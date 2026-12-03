@@ -192,7 +192,7 @@ async def test_initial_refresh_defers_optional_data(mock_dwd_data):
     assert data._update() is True
     data._update_radar_precipitation.assert_not_called()
     data.dwd_weather.update.assert_called_once_with(
-        force_hourly=True,
+        force_hourly=False,
         with_forecast=True,
         with_measurements=False,
         with_report=False,
@@ -208,8 +208,8 @@ async def test_initial_refresh_defers_optional_data(mock_dwd_data):
         assert data._update() is True
     data._update_radar_precipitation.assert_called_once()
     data.dwd_weather.update.assert_called_with(
-        force_hourly=False,
-        with_forecast=False,
+        force_hourly=True,
+        with_forecast=True,
         with_measurements=True,
         with_report=True,
         with_uv=True,

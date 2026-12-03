@@ -445,9 +445,12 @@ class DWDWeatherData:
             CONF_DATA_TYPE_REPORT,
             CONF_DATA_TYPE_MIXED,
         )
+        # The hourly data comes from a file with all stations (about 35 MB). Setup
+        # uses the small single station file and the deferred refresh gets the hourly one.
+        hourly = self._config[CONF_HOURLY_UPDATE]
         self.dwd_weather.update(
-            force_hourly=self._config[CONF_HOURLY_UPDATE] and not details_pending,
-            with_forecast=not details_pending,
+            force_hourly=hourly and not forecast_only,
+            with_forecast=hourly or not details_pending,
             with_measurements=should_request_measurements and not forecast_only,
             with_report=not forecast_only,
             with_uv=not forecast_only,
