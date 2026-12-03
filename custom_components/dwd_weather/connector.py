@@ -1,5 +1,6 @@
 """Connector class to retrieve data, which is use by the weather and sensor enities."""
 
+import base64
 import logging
 from datetime import datetime, timedelta, timezone
 import math
@@ -142,6 +143,9 @@ conversion_table_map_homemarker_shape = {
 _LOGGER = logging.getLogger(__name__)
 
 SUNSHINE_STORAGE_VERSION = 1
+FORECAST_STORAGE_VERSION = 1
+# Older saved forecasts are not used at startup
+FORECAST_CACHE_MAX_AGE = timedelta(hours=24)
 
 
 class DWDWeatherData:
@@ -183,6 +187,14 @@ class DWDWeatherData:
         self._radar_next_precipitation = None
         self._initial_forecast_only = False
         self._initial_details_pending = False
+        self._cached_forecast = None
+        self._forecast_to_save = None
+        self._refresh_cached_forecast = False
+        self._forecast_store = Store(
+            hass,
+            FORECAST_STORAGE_VERSION,
+            f"{DOMAIN}_forecast_{self._config_entry_id}_{self._config[CONF_STATION_ID]}",
+        )
         self._sunshine_store = Store(
             hass,
             SUNSHINE_STORAGE_VERSION,
@@ -208,6 +220,68 @@ class DWDWeatherData:
         if self._reset_sunshine_accumulator_if_new_day():
             await self._async_save_sunshine_state()
         self._initial_forecast_only = True
+        await self._async_restore_forecast()
+        self._wrap_forecast_downloads()
+
+    async def _async_restore_forecast(self) -> None:
+        """Load the last downloaded forecast file, if it is still usable."""
+        cached = await self._forecast_store.async_load()
+        try:
+            age = datetime.now(timezone.utc) - datetime.fromisoformat(
+                cached["saved_at"]
+            )
+            if (
+                cached["hourly"] == self._config[CONF_HOURLY_UPDATE]
+                and age < FORECAST_CACHE_MAX_AGE
+            ):
+                self._cached_forecast = (
+                    base64.b64decode(cached["kml"]),
+                    dict(cached["etags"]),
+                )
+        except (KeyError, TypeError, ValueError):
+            return
+
+    def _wrap_forecast_downloads(self) -> None:
+        """Serve the first forecast from disk and remember new downloads."""
+        for name, is_hourly in (
+            ("download_small_kml", False),
+            ("download_large_kml", True),
+        ):
+            setattr(
+                self.dwd_weather,
+                name,
+                self._cached_download(getattr(self.dwd_weather, name), is_hourly),
+            )
+
+    def _cached_download(self, download, is_hourly: bool):
+        """Wrap one of the library's forecast download methods."""
+
+        def wrapper(station_id):
+            if self._cached_forecast is not None:
+                kml, etags = self._cached_forecast
+                self._cached_forecast = None
+                if self._initial_forecast_only:
+                    try:
+                        self.dwd_weather.parse_kml(kml)
+                    except Exception:  # a damaged cache must not block setup
+                        _LOGGER.warning("Ignoring unreadable saved forecast")
+                        self.dwd_weather.issue_time = None
+                    else:
+                        # With the ETag the server can answer "not modified"
+                        self.dwd_weather.etags.update(etags)
+                        self._refresh_cached_forecast = True
+                        return None
+            kml = download(station_id)
+            if kml is not None and is_hourly == self._config[CONF_HOURLY_UPDATE]:
+                self._forecast_to_save = {
+                    "kml": base64.b64encode(kml).decode("ascii"),
+                    "etags": dict(self.dwd_weather.etags),
+                    "hourly": is_hourly,
+                    "saved_at": datetime.now(timezone.utc).isoformat(),
+                }
+            return kml
+
+        return wrapper
 
     async def _async_restore_sunshine_state(self) -> None:
         """Restore the persisted sunshine accumulator state."""
@@ -405,6 +479,10 @@ class DWDWeatherData:
             raise UpdateFailed(
                 f"Failed to download the DWD forecast: {error}"
             ) from error
+        finally:
+            if self._forecast_to_save is not None:
+                forecast, self._forecast_to_save = self._forecast_to_save, None
+                await self._forecast_store.async_save(forecast)
         if updated:
             await self._async_process_sunshine_accumulator()
             for entity in self.entities:
@@ -445,9 +523,14 @@ class DWDWeatherData:
             CONF_DATA_TYPE_REPORT,
             CONF_DATA_TYPE_MIXED,
         )
+        # The hourly data comes from a file with all stations (about 35 MB). Setup
+        # uses the small single station file and the deferred refresh gets the hourly one.
+        hourly = self._config[CONF_HOURLY_UPDATE]
         self.dwd_weather.update(
-            force_hourly=self._config[CONF_HOURLY_UPDATE] and not details_pending,
-            with_forecast=not details_pending,
+            force_hourly=hourly and not forecast_only,
+            with_forecast=(
+                hourly or not details_pending or self._refresh_cached_forecast
+            ),
             with_measurements=should_request_measurements and not forecast_only,
             with_report=not forecast_only,
             with_uv=not forecast_only,
@@ -531,6 +614,8 @@ class DWDWeatherData:
 
         self._initial_forecast_only = False
         self._initial_details_pending = forecast_only
+        if not forecast_only:
+            self._refresh_cached_forecast = False
         _LOGGER.debug("Forecast data {}".format(self.dwd_weather.forecast_data))
         return True
 
