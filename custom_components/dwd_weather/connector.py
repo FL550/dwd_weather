@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 import math
 import re
 import time
+import zlib
 from typing import Any
 import PIL
 import PIL.ImageDraw
@@ -146,6 +147,9 @@ SUNSHINE_STORAGE_VERSION = 1
 FORECAST_STORAGE_VERSION = 1
 # Older saved forecasts are not used at startup
 FORECAST_CACHE_MAX_AGE = timedelta(hours=24)
+# Many installs run from SD cards: new forecasts are saved at most this often,
+# and on shutdown or unload
+FORECAST_SAVE_DELAY = timedelta(hours=6)
 
 
 class DWDWeatherData:
@@ -189,6 +193,7 @@ class DWDWeatherData:
         self._initial_details_pending = False
         self._cached_forecast = None
         self._forecast_to_save = None
+        self._unsaved_forecast = None
         self._refresh_cached_forecast = False
         self._forecast_store = Store(
             hass,
@@ -235,10 +240,10 @@ class DWDWeatherData:
                 and age < FORECAST_CACHE_MAX_AGE
             ):
                 self._cached_forecast = (
-                    base64.b64decode(cached["kml"]),
+                    zlib.decompress(base64.b64decode(cached["kml_zlib"])),
                     dict(cached["etags"]),
                 )
-        except (KeyError, TypeError, ValueError):
+        except (KeyError, TypeError, ValueError, zlib.error):
             return
 
     def _wrap_forecast_downloads(self) -> None:
@@ -274,7 +279,8 @@ class DWDWeatherData:
             kml = download(station_id)
             if kml is not None and is_hourly == self._config[CONF_HOURLY_UPDATE]:
                 self._forecast_to_save = {
-                    "kml": base64.b64encode(kml).decode("ascii"),
+                    # The forecast file is XML and shrinks to about a tenth
+                    "kml_zlib": base64.b64encode(zlib.compress(kml, 9)).decode("ascii"),
                     "etags": dict(self.dwd_weather.etags),
                     "hourly": is_hourly,
                     "saved_at": datetime.now(timezone.utc).isoformat(),
@@ -282,6 +288,16 @@ class DWDWeatherData:
             return kml
 
         return wrapper
+
+    def _take_unsaved_forecast(self) -> dict | None:
+        """Return the forecast for a scheduled save, which then writes it."""
+        forecast, self._unsaved_forecast = self._unsaved_forecast, None
+        return forecast
+
+    async def async_save_forecast(self) -> None:
+        """Write a forecast that is still waiting for its scheduled save."""
+        if self._unsaved_forecast is not None:
+            await self._forecast_store.async_save(self._take_unsaved_forecast())
 
     async def _async_restore_sunshine_state(self) -> None:
         """Restore the persisted sunshine accumulator state."""
@@ -481,8 +497,13 @@ class DWDWeatherData:
             ) from error
         finally:
             if self._forecast_to_save is not None:
-                forecast, self._forecast_to_save = self._forecast_to_save, None
-                await self._forecast_store.async_save(forecast)
+                self._unsaved_forecast = self._forecast_to_save
+                self._forecast_to_save = None
+                # Does not move a save that is already scheduled
+                self._forecast_store.async_delay_save(
+                    self._take_unsaved_forecast,
+                    FORECAST_SAVE_DELAY.total_seconds(),
+                )
         if updated:
             await self._async_process_sunshine_accumulator()
             for entity in self.entities:

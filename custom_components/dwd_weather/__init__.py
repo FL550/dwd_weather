@@ -80,6 +80,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
     if entry.data[CONF_ENTITY_TYPE] == CONF_ENTITY_TYPE_STATION:
         dwd_weather_data = DWDWeatherData(hass, entry)
         await dwd_weather_data.async_initialize()
+        # Home Assistant writes the forecast itself on shutdown, but not on reload
+        entry.async_on_unload(dwd_weather_data.async_save_forecast)
 
         # Coordinator checks for new updates
         dwdweather_coordinator = DataUpdateCoordinator(
