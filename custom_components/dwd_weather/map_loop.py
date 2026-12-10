@@ -1,18 +1,19 @@
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
-from io import BytesIO
 import logging
 from typing import Iterable
 
-from PIL import Image, ImageFile
-import requests
+from PIL import ImageFile
 from simple_dwd_weatherforecast.basemap import BaseMap
 from simple_dwd_weatherforecast.dwdmap import (
+    WMS_URL,
     ImageBoundaries,
     Marker,
+    WMSServiceException,
     WeatherBackgroundMapType,
     WeatherMapType,
     draw_marker,
+    fetch_wms_image,
     get_time_last_5_min,
     put_on_basemap,
     split_basemap,
@@ -30,9 +31,6 @@ _LOGGER = logging.getLogger(__name__)
 
 # Number of parallel WMS fetch workers
 _FETCH_WORKERS = 5
-
-# WMS request timeout in seconds
-_WMS_TIMEOUT = 25
 
 # How long to cache model images before re-fetching (model runs update every ~3-6h)
 _MODEL_CACHE_TTL = timedelta(hours=1)
@@ -135,6 +133,8 @@ class FutureImageLoop:
         # real frame for that slot has not been published by DWD yet.
         self._display_times: list[datetime] = []
         self._not_published_times: dict[datetime, set[datetime]] = {}
+        # Errors of the last fetch round, filled by the fetch threads
+        self._fetch_errors: dict[datetime, Exception] = {}
 
         # NOTE: Do NOT call self.update() here.
         # WMS fetching is deferred to the first explicit update() call.
@@ -276,6 +276,7 @@ class FutureImageLoop:
         # --- Fetch missing images in parallel ---
         fetched: dict[datetime, ImageFile.ImageFile] = {}
         failed: list[datetime] = []
+        self._fetch_errors.clear()
         if to_fetch:
             with ThreadPoolExecutor(max_workers=_FETCH_WORKERS) as executor:
                 futures = {
@@ -292,10 +293,14 @@ class FutureImageLoop:
                         failed.append(t)
 
         if failed:
+            reasons = sorted(
+                {str(self._fetch_errors[t]) for t in failed if t in self._fetch_errors}
+            )
             _LOGGER.warning(
-                "Could not fetch %d weather image(s) for map loop slot %s",
+                "Could not fetch %d weather image(s) for map loop slot %s: %s",
                 len(failed),
                 now,
+                "; ".join(reasons) or "unknown error",
             )
 
         # --- Merge results ---
@@ -346,9 +351,11 @@ class FutureImageLoop:
                     )
 
         # --- Update caches ---
-        # Past cache: store all past images (immutable)
+        # Past cache: store past images (immutable). A fallback image shows another
+        # time; cached under this slot it would later be shown with the slot's
+        # time, so the slot is fetched again instead.
         for t in past_times:
-            if t in new_images:
+            if t in new_images and actual_time_for.get(t) == t:
                 self._past_cache[t] = new_images[t]
         # Evict past cache entries that are no longer in the window
         current_past_set = set(past_times)
@@ -445,6 +452,7 @@ class FutureImageLoop:
             return _FRAME_NOT_PUBLISHED
         except Exception as e:
             _LOGGER.debug("Could not fetch weather image for %s: %s", date, e)
+            self._fetch_errors[date] = e
             return None
 
     def _get_image(self, date: datetime) -> ImageFile.ImageFile:
@@ -503,7 +511,7 @@ class FutureImageLoop:
             bgcolor = "0x1C1C1C"
 
         url = (
-            f"https://maps.dwd.de/geoserver/dwd/wms?service=WMS&version=1.3.0"
+            f"{WMS_URL}?service=WMS&version=1.3.0"
             f"&request=GetMap&layers={layers}&bbox={self._miny},{self._minx},{self._maxy},{self._maxx}"
             f"&width={self._image_width}&height={self._image_height}&srs=EPSG:4326&styles={styles}&format=image/png"
             f"&TIME={date.strftime('%Y-%m-%dT%H:%M:00.0Z')}&bgcolor={bgcolor}"
@@ -512,26 +520,16 @@ class FutureImageLoop:
             url += "&transparent=true"
 
         _LOGGER.debug("Requesting WMS URL: %s", url)
-        request = requests.get(url, timeout=_WMS_TIMEOUT)
-        if request.status_code != 200:
-            raise ConnectionError(
-                f"Error during image request from DWD servers (HTTP {request.status_code}): {url}"
-            )
-        content_type = request.headers.get("content-type")
-        if content_type != "image/png":
-            if (
-                content_type is not None
-                and content_type.startswith("text/xml")
-                and b"<ServiceException" in request.content
-            ):
+        try:
+            image = fetch_wms_image(url)
+        except WMSServiceException as e:
+            # Only an unknown time means that DWD has not published the frame yet.
+            # Other errors, e.g. an unknown layer, are real errors.
+            if e.code == WMSServiceException.INVALID_DIMENSION_VALUE:
                 raise FrameNotPublished(
                     f"Frame not published for {date.strftime('%Y-%m-%dT%H:%M:00.0Z')}"
-                )
-            raise TypeError(f"Unexpected content type: {content_type}")
-        try:
-            image = Image.open(BytesIO(request.content))
-        except Exception as e:
-            raise RuntimeError(f"Error during image parsing: {url}") from e
+                ) from e
+            raise
 
         if self._basemap is not None:
             image, complete = put_on_basemap(

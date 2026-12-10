@@ -57,6 +57,7 @@ def _png(image: Image.Image) -> bytes:
 def _response(content: bytes) -> MagicMock:
     response = MagicMock()
     response.status_code = 200
+    response.is_redirect = False
     response.headers = {"content-type": "image/png"}
     response.content = content
     return response
@@ -75,7 +76,8 @@ def servers():
     """DWD sends rain in the left half of a transparent image, BKG plain land.
 
     The integration and the library share the one requests module, so a single
-    patch answers both and tells them apart by the host.
+    fake answers both and tells them apart by the host. The base map is loaded
+    with requests.get, the DWD layers through the shared requests.Session.
     """
     weather = Image.new("RGBA", SIZE, (0, 0, 0, 0))
     weather.paste((*RAIN, 255), (0, 0, SIZE[0] // 2, SIZE[1]))
@@ -90,7 +92,10 @@ def servers():
             raise requests.ConnectionError
         return _response(_png(Image.new("RGB", SIZE, LAND)))
 
-    with patch("requests.get", side_effect=answer):
+    with (
+        patch("requests.get", side_effect=answer),
+        patch("requests.Session.get", side_effect=answer),
+    ):
         yield state
 
 
