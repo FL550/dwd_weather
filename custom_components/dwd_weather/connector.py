@@ -1832,6 +1832,19 @@ class DWDWeatherData:
         return abs_hum
 
 
+# Maps with one model run a day. Once the run of the day is published, their image
+# only changes when the shown day changes.
+_DAILY_RUN_MAPS = (CONF_MAP_FOREGROUND_MAXTEMP, CONF_MAP_FOREGROUND_UVINDEX)
+
+# Without a time the DWD shows the day nearest to now, so from noon (UTC) on the
+# next day.
+_DAILY_MAP_DAY_SHIFT = timedelta(hours=12)
+
+# Fetch a finished daily map again after this time anyway, in case the DWD
+# changes it in another way.
+_DAILY_MAP_MAX_AGE = timedelta(hours=1)
+
+
 class DWDMapData:
     def __init__(self, hass, config_entry: ConfigEntry):
         """Initialize the data object."""
@@ -1848,6 +1861,12 @@ class DWDMapData:
         self._cachedwidth = 0
         self._image_nr = 0
         self.last_update_time = None
+        # State of the daily map, see _daily_map_unchanged
+        self._daily_key = None
+        self._daily_image_run: datetime | None = None
+        self._daily_fetched_at: datetime | None = None
+        self._daily_published_run: datetime | None = None
+        self._daily_pending = None
 
     async def async_update(self):
         """Async wrapper for update method."""
@@ -1874,9 +1893,10 @@ class DWDMapData:
                 self._cachedheight,
             )
         )
+        # The loop only depends on the height, its width is derived from it. A
+        # different width alone must not load all frames again.
         if (
             self._maploop
-            and self._width == self._cachedwidth
             and self._height == self._cachedheight
             and self.last_config_change == self._configentry.modified_at
         ):
@@ -2038,9 +2058,76 @@ class DWDMapData:
                 all_times[-1].strftime("%H:%M") if all_times else "?",
             )
 
+    def _daily_run_published(self, day: datetime, run: datetime) -> bool:
+        """Ask the DWD whether the run of the day is published for the shown day.
+
+        A request of a single pixel is enough: without the run the DWD answers with
+        an error instead of drawing a map.
+        """
+        layer = self.map_maptype(self._configdata[CONF_MAP_FOREGROUND_TYPE])
+        url = (
+            f"{dwdmap.WMS_URL}?service=WMS&version=1.3.0&request=GetMap"
+            f"&layers={layer.value}&styles=&format=image/png&srs=EPSG:4326"  # type: ignore
+            f"&bbox={dwdmap.germany_boundaries.miny},{dwdmap.germany_boundaries.minx},"
+            f"{dwdmap.germany_boundaries.maxy},{dwdmap.germany_boundaries.maxx}"
+            f"&width=1&height=1&TIME={day.strftime('%Y-%m-%dT00:00:00.000Z')}"
+            f"&DIM_REFERENCE_TIME={run.strftime('%Y-%m-%dT00:00:00.000Z')}"
+        )
+        try:
+            dwdmap.fetch_wms_image(url)
+        except (OSError, TypeError, RuntimeError) as e:
+            # Errors of fetch_wms_image and requests. Without the run the DWD answers
+            # with InvalidDimensionValue; after any other error the map is fetched.
+            if not (
+                isinstance(e, dwdmap.WMSServiceException)
+                and e.code == dwdmap.WMSServiceException.INVALID_DIMENSION_VALUE
+            ):
+                _LOGGER.debug("Could not check the run of the daily map: %s", e)
+            return False
+        return True
+
+    def _daily_map_unchanged(self) -> bool:
+        """Return True if the daily map shown now is still the one the DWD has.
+
+        The DWD publishes the UV index and the felt temperature once a day. Without a
+        time it shows the day nearest to now. So the image changes when that day
+        changes and when the run of the day is published, and not in between.
+        """
+        self._daily_pending = None
+        if self._configdata[CONF_MAP_FOREGROUND_TYPE] not in _DAILY_RUN_MAPS:
+            return False
+        now = datetime.now(timezone.utc)
+        day = (now + _DAILY_MAP_DAY_SHIFT).replace(
+            hour=0, minute=0, second=0, microsecond=0
+        )
+        run = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        # What the image shows: size, options and day
+        key = (self._width, self._height, self._configentry.modified_at, day)
+        published = self._daily_published_run == run
+        if not published:
+            published = self._daily_run_published(day, run)
+            if published:
+                self._daily_published_run = run
+        fresh = (
+            self._image is not None
+            and self._daily_key == key
+            and self._daily_fetched_at is not None
+            and now - self._daily_fetched_at < _DAILY_MAP_MAX_AGE
+        )
+        # Before the run of the day is published, the image shows the newest run
+        # there is. Once it is published, the image has to show it.
+        if fresh and (not published or self._daily_image_run == run):
+            return True
+        # Taken over once the map is fetched, see _update_single
+        self._daily_pending = (key, run if published else None, now)
+        return False
+
     def _update_single(self):
         # prevent distortion of map
         if self._height and self._width:
+            if self._daily_map_unchanged():
+                _LOGGER.debug("Daily map is unchanged, nothing to fetch")
+                return
             width = round(self._height / 1.115)
             markers = []
             if self._configdata[CONF_MAP_HOMEMARKER]:
@@ -2108,6 +2195,13 @@ class DWDMapData:
                     basemap_cache_dir=self.basemap_cache_dir,
                     basemap_blend=self._configdata.get(CONF_MAP_BASEMAP_BLEND, False),
                 )
+            if self._daily_pending is not None:
+                (
+                    self._daily_key,
+                    self._daily_image_run,
+                    self._daily_fetched_at,
+                ) = self._daily_pending
+                self._daily_pending = None
 
     def get_image(self):
         buf = BytesIO()
