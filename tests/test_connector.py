@@ -135,6 +135,7 @@ async def test_get_forecast_hourly_estimates_shift_for_hourly_update(mock_dwd_da
     """Hourly update forecasts read precipitation estimates at the period end."""
     timestamp = datetime(2026, 1, 1, 12, tzinfo=timezone.utc)
     mock_dwd_data._config["hourly_update"] = True
+    mock_dwd_data._hourly_data_loaded = True
     
     # Mock get_forecast_hourly to return raw data
     with patch.object(mock_dwd_data, 'get_forecast_hourly') as mock_get_hourly:
@@ -192,7 +193,7 @@ async def test_initial_refresh_defers_optional_data(mock_dwd_data):
     assert data._update() is True
     data._update_radar_precipitation.assert_not_called()
     data.dwd_weather.update.assert_called_once_with(
-        force_hourly=True,
+        force_hourly=False,
         with_forecast=True,
         with_measurements=False,
         with_report=False,
@@ -208,8 +209,8 @@ async def test_initial_refresh_defers_optional_data(mock_dwd_data):
         assert data._update() is True
     data._update_radar_precipitation.assert_called_once()
     data.dwd_weather.update.assert_called_with(
-        force_hourly=False,
-        with_forecast=False,
+        force_hourly=True,
+        with_forecast=True,
         with_measurements=True,
         with_report=True,
         with_uv=True,
@@ -516,6 +517,7 @@ def test_hourly_forecast_precipitation_estimates(mock_dwd_data, hourly_update):
     """Estimates follow the precipitation period and preserve zero and missing data."""
     _setup_forecast_weather_mocks(mock_dwd_data)
     mock_dwd_data._config["hourly_update"] = hourly_update
+    mock_dwd_data._hourly_data_loaded = hourly_update
     mock_dwd_data._config["additional_forecast_attributes"] = False
     now = datetime(2026, 1, 1, 12, tzinfo=timezone.utc)
     period = now + timedelta(hours=int(hourly_update))
@@ -559,6 +561,7 @@ async def test_hourly_forecast_precipitation_estimates_missing_in_hourly_update(
     """MOSMIX-S and missing quantiles remain unavailable, not zero."""
     _setup_forecast_weather_mocks(mock_dwd_data)
     mock_dwd_data._config["hourly_update"] = True
+    mock_dwd_data._hourly_data_loaded = True
     
     # Mock get_forecast_hourly to return raw data
     with patch.object(mock_dwd_data, 'get_forecast_hourly') as mock_get_hourly:
@@ -608,6 +611,7 @@ def test_hourly_update_shifts_condition_to_period_end(mock_dwd_data):
     """Hourly conditions should use the timestamp ending the forecast period."""
     _setup_forecast_weather_mocks(mock_dwd_data)
     mock_dwd_data._config["hourly_update"] = True
+    mock_dwd_data._hourly_data_loaded = True
     mock_dwd_data.dwd_weather.get_timeframe_condition = MagicMock(return_value="rainy")
 
     class FrozenDateTime(datetime):

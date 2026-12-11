@@ -183,6 +183,9 @@ class DWDWeatherData:
         self._radar_next_precipitation = None
         self._initial_forecast_only = False
         self._initial_details_pending = False
+        # True once the MOSMIX_S file (hourly mode) is loaded. Until then the
+        # forecast is MOSMIX_L, which has no one-hour label shift.
+        self._hourly_data_loaded = False
         self._sunshine_store = Store(
             hass,
             SUNSHINE_STORAGE_VERSION,
@@ -406,7 +409,9 @@ class DWDWeatherData:
                 f"Failed to download the DWD forecast: {error}"
             ) from error
         if updated:
-            await self._async_process_sunshine_accumulator()
+            # Skip the provisional MOSMIX_L values, or they stay in the daily total
+            if self._hourly_data_loaded or not self._config[CONF_HOURLY_UPDATE]:
+                await self._async_process_sunshine_accumulator()
             for entity in self.entities:
                 await entity.async_update_listeners(("daily", "hourly"))
         elif day_changed:
@@ -445,9 +450,12 @@ class DWDWeatherData:
             CONF_DATA_TYPE_REPORT,
             CONF_DATA_TYPE_MIXED,
         )
+        # The hourly data comes from a file with all stations (about 35 MB). Setup
+        # uses the small single station file and the deferred refresh gets the hourly one.
+        hourly = self._config[CONF_HOURLY_UPDATE]
         self.dwd_weather.update(
-            force_hourly=self._config[CONF_HOURLY_UPDATE] and not details_pending,
-            with_forecast=not details_pending,
+            force_hourly=hourly and not forecast_only,
+            with_forecast=hourly or not details_pending,
             with_measurements=should_request_measurements and not forecast_only,
             with_report=not forecast_only,
             with_uv=not forecast_only,
@@ -531,6 +539,7 @@ class DWDWeatherData:
 
         self._initial_forecast_only = False
         self._initial_details_pending = forecast_only
+        self._hourly_data_loaded = hourly and not forecast_only
         _LOGGER.debug("Forecast data {}".format(self.dwd_weather.forecast_data))
         return True
 
@@ -685,7 +694,7 @@ class DWDWeatherData:
                     # MOSMIX-S RR1c and ww describe the hour ending at the label.
                     period_timestep = (
                         timestep + timedelta(hours=1)
-                        if self._config[CONF_HOURLY_UPDATE]
+                        if self._hourly_data_loaded
                         else timestep
                     )
                     condition = self.dwd_weather.get_timeframe_condition(
@@ -906,7 +915,7 @@ class DWDWeatherData:
             precipitation_time = datetime.strptime(
                 forecast_item[ATTR_FORECAST_TIME], "%Y-%m-%dT%H:%M:%SZ"
             ).replace(tzinfo=timezone.utc)
-            if self._config[CONF_HOURLY_UPDATE]:
+            if self._hourly_data_loaded:
                 precipitation_time += timedelta(hours=1)
             for weather_type, attribute in (
                 (WeatherDataType.PRECIPITATION_MIN, ATTR_FORECAST_PRECIPITATION_MIN),
