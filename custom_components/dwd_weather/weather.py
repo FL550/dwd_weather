@@ -133,6 +133,11 @@ class DWDWeather(DWDWeatherEntity, WeatherEntity):
         return self._connector.get_humidity()
 
     @property
+    def cloud_coverage(self):
+        """Return the cloud coverage in %."""
+        return self._connector.get_cloud_coverage()
+
+    @property
     def native_precipitation_unit(self):
         """Return the precipitation unit."""
         return UnitOfLength.MILLIMETERS

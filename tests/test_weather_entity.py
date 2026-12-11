@@ -30,6 +30,7 @@ def weather_entity(hass_data):
     connector.get_visibility = MagicMock(return_value=12.0)
     connector.get_humidity = MagicMock(return_value=65)
     connector.get_uv_index = MagicMock(return_value=3)
+    connector.get_cloud_coverage = MagicMock(return_value=75)
     connector.get_apparent_temperature = MagicMock(return_value=10.9)
     connector.get_airquality = MagicMock(return_value={"PM2_5": 12.0, "PM10": 20.0})
     connector.get_forecast = MagicMock(return_value=[{"condition": "sunny"}])
@@ -73,6 +74,21 @@ def test_weather_value_properties(weather_entity):
     assert weather_entity.native_visibility == 12.0
     assert weather_entity.humidity == 65
     assert weather_entity.uv_index == 3
+    assert weather_entity.cloud_coverage == 75
+
+
+def test_weather_cloud_coverage_in_state_attributes(hass, weather_entity):
+    """Cloud coverage is exposed as attribute of the weather entity (#333)."""
+    weather_entity.hass = hass
+    assert weather_entity.state_attributes["cloud_coverage"] == 75
+
+
+def test_weather_cloud_coverage_missing(hass, weather_entity):
+    """No cloud coverage value from DWD leaves the attribute out."""
+    weather_entity.hass = hass
+    weather_entity._connector.get_cloud_coverage.return_value = None
+    assert weather_entity.cloud_coverage is None
+    assert "cloud_coverage" not in weather_entity.state_attributes
 
 
 def test_weather_attribution_and_extra_attributes(weather_entity):
