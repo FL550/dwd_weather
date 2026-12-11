@@ -10,11 +10,17 @@ import pytest
 from custom_components.dwd_weather.map_loop import (
     _FRAME_NOT_PUBLISHED,
     _RETRY_COOLDOWN,
-    _WMS_TIMEOUT,
     FrameNotPublished,
     FutureImageLoop,
 )
-from simple_dwd_weatherforecast.dwdmap import WeatherBackgroundMapType, WeatherMapType
+from simple_dwd_weatherforecast.dwdmap import (
+    WeatherBackgroundMapType,
+    WeatherMapType,
+    WMSRedirectError,
+    WMSServiceException,
+)
+
+FETCH_WMS_IMAGE = "custom_components.dwd_weather.map_loop.fetch_wms_image"
 
 
 def test_future_image_loop_initialization():
@@ -504,6 +510,18 @@ def test_future_image_loop_get_image_safe_returns_none_on_error():
         assert loop._get_image_safe(datetime.now(timezone.utc)) is None
 
 
+def _radar_loop(**kwargs) -> FutureImageLoop:
+    return FutureImageLoop(
+        minx=9.0,
+        miny=47.0,
+        maxx=15.0,
+        maxy=55.0,
+        map_types=[WeatherMapType.NIEDERSCHLAGSRADAR],
+        background_types=[],
+        **kwargs,
+    )
+
+
 def test_future_image_loop_get_image_builds_model_layer_url_and_dark_mode_bg():
     """_get_image should request model layer and dark mode background when configured."""
     loop = FutureImageLoop(
@@ -522,20 +540,7 @@ def test_future_image_loop_get_image_builds_model_layer_url_and_dark_mode_bg():
     date = datetime(2026, 8, 9, 13, 0, 0, tzinfo=timezone.utc)
     loop._model_times = {date}
 
-    image = Image.new("RGB", (4, 4), color=(20, 20, 20))
-    content = MagicMock()
-    content.status_code = 200
-    content.headers = {"content-type": "image/png"}
-
-    from io import BytesIO
-
-    raw = BytesIO()
-    image.save(raw, format="PNG")
-    content.content = raw.getvalue()
-
-    with patch(
-        "custom_components.dwd_weather.map_loop.requests.get", return_value=content
-    ) as mock_get:
+    with patch(FETCH_WMS_IMAGE, return_value=Image.new("RGB", (4, 4))) as mock_fetch:
         with patch(
             "custom_components.dwd_weather.map_loop.draw_marker",
             side_effect=lambda img, *_: img,
@@ -543,8 +548,8 @@ def test_future_image_loop_get_image_builds_model_layer_url_and_dark_mode_bg():
             result = loop._get_image(date)
 
     assert result.size == (4, 4)
-    request_url = mock_get.call_args[0][0]
-    assert mock_get.call_args.kwargs["timeout"] == _WMS_TIMEOUT
+    request_url = mock_fetch.call_args[0][0]
+    assert request_url.startswith("https://maps.dwd.de/geoserver/dwd/wms?")
     assert (
         "layers=dwd:bluemarble,dwd:Icon-eu_reg00625_fd_sl_TOTPREC01H,dwd:Laender"
         in request_url
@@ -554,92 +559,107 @@ def test_future_image_loop_get_image_builds_model_layer_url_and_dark_mode_bg():
 
 
 @pytest.mark.parametrize(
-    "status_code,content_type,error_type",
+    "error",
     [
-        (500, "image/png", ConnectionError),
-        (200, "text/xml", TypeError),
+        ConnectionError("HTTP 500"),
+        WMSRedirectError("url", "https://brz-maps.dwd.de/geoserver"),
+        TypeError("Unexpected content type: text/html"),
+        RuntimeError("Error during image parsing"),
     ],
 )
-def test_future_image_loop_get_image_raises_for_invalid_response(
-    status_code,
-    content_type,
-    error_type,
-):
-    """_get_image should fail fast for non-200 or non-image responses."""
-    loop = FutureImageLoop(
-        minx=9.0,
-        miny=47.0,
-        maxx=15.0,
-        maxy=55.0,
-        map_types=[WeatherMapType.NIEDERSCHLAGSRADAR],
-        background_types=[],
-    )
-
+def test_future_image_loop_get_image_raises_fetch_errors(error):
+    """_get_image should pass on errors of the WMS request."""
+    loop = _radar_loop()
     date = datetime(2026, 8, 9, 13, 0, 0, tzinfo=timezone.utc)
-    response = MagicMock()
-    response.status_code = status_code
-    response.headers = {"content-type": content_type}
-    response.content = b"ignored"
 
-    with patch(
-        "custom_components.dwd_weather.map_loop.requests.get", return_value=response
-    ):
-        with pytest.raises(error_type):
+    with patch(FETCH_WMS_IMAGE, side_effect=error):
+        with pytest.raises(type(error)):
             loop._get_image(date)
 
 
-def test_future_image_loop_get_image_raises_frame_not_published_for_service_exception():
-    """ServiceException XML should be treated as an unpublished frame."""
-    loop = FutureImageLoop(
-        minx=9.0,
-        miny=47.0,
-        maxx=15.0,
-        maxy=55.0,
-        map_types=[WeatherMapType.NIEDERSCHLAGSRADAR],
-        background_types=[],
-    )
-
+def test_future_image_loop_get_image_raises_frame_not_published_for_unknown_time():
+    """An unknown time means that DWD has not published the frame yet."""
+    loop = _radar_loop()
     date = datetime(2026, 8, 9, 12, 0, 0, tzinfo=timezone.utc)
-    response = MagicMock()
-    response.status_code = 200
-    response.headers = {"content-type": "text/xml"}
-    response.content = (
-        b"<ServiceExceptionReport><ServiceException/></ServiceExceptionReport>"
+    error = WMSServiceException(
+        WMSServiceException.INVALID_DIMENSION_VALUE, "no match for time", "url"
     )
 
-    with patch(
-        "custom_components.dwd_weather.map_loop.requests.get", return_value=response
-    ):
+    with patch(FETCH_WMS_IMAGE, side_effect=error):
         with pytest.raises(FrameNotPublished):
             loop._get_image(date)
+        assert loop._get_image_safe(date) is _FRAME_NOT_PUBLISHED
 
 
-def test_future_image_loop_get_image_raises_runtime_error_when_image_parsing_fails():
-    """_get_image should raise RuntimeError when PNG payload cannot be parsed."""
-    loop = FutureImageLoop(
-        minx=9.0,
-        miny=47.0,
-        maxx=15.0,
-        maxy=55.0,
-        map_types=[WeatherMapType.NIEDERSCHLAGSRADAR],
-        background_types=[],
+def test_future_image_loop_get_image_treats_other_service_exceptions_as_errors():
+    """An unknown layer is an error, not an unpublished frame."""
+    loop = _radar_loop()
+    date = datetime(2026, 8, 9, 12, 0, 0, tzinfo=timezone.utc)
+    error = WMSServiceException(
+        WMSServiceException.LAYER_NOT_DEFINED, "Could not find layer", "url"
     )
 
-    date = datetime(2026, 8, 9, 13, 0, 0, tzinfo=timezone.utc)
-    response = MagicMock()
-    response.status_code = 200
-    response.headers = {"content-type": "image/png"}
-    response.content = b"not-a-valid-png"
+    with patch(FETCH_WMS_IMAGE, side_effect=error):
+        with pytest.raises(WMSServiceException):
+            loop._get_image(date)
+        assert loop._get_image_safe(date) is None
+
+
+def test_future_image_loop_does_not_cache_fallback_as_past_frame():
+    """A fallback image must not be cached under the time of the missing frame."""
+    loop = _radar_loop(steps_past=3, steps_future=0, hours_future=0)
+
+    now = datetime(2026, 8, 9, 12, 0, 0, tzinfo=timezone.utc)
+    older = now - timedelta(minutes=10)
+    missing = now - timedelta(minutes=5)
+    images = {
+        t: Image.new("RGB", (10, 10), color=(i, i, i))
+        for i, t in enumerate((older, missing, now))
+    }
+    failing = {missing}
+
+    def _fetch(date):
+        return None if date in failing else images[date]
 
     with patch(
-        "custom_components.dwd_weather.map_loop.requests.get", return_value=response
+        "custom_components.dwd_weather.map_loop.get_time_last_5_min",
+        return_value=now,
     ):
-        with patch(
-            "custom_components.dwd_weather.map_loop.Image.open",
-            side_effect=OSError("bad image"),
-        ):
-            with pytest.raises(RuntimeError):
-                loop._get_image(date)
+        with patch.object(loop, "_get_image_safe", side_effect=_fetch):
+            loop.update()
+
+        # The fallback is shown with the time it really shows
+        assert loop._all_times == [older, missing, now]
+        assert loop._display_times == [older, older, now]
+        assert missing not in loop._past_cache
+        assert older in loop._past_cache
+
+        # The next try fetches the missing frame and shows it with its time
+        failing.clear()
+        loop._last_attempt = now - _RETRY_COOLDOWN
+        with patch.object(loop, "_get_image_safe", side_effect=_fetch) as mock_fetch:
+            loop.update()
+
+    assert missing in [call.args[0] for call in mock_fetch.call_args_list]
+    assert loop._display_times == [older, missing, now]
+    assert loop._images[1] is images[missing]
+    assert loop._past_cache[missing] is images[missing]
+
+
+def test_future_image_loop_logs_fetch_errors(caplog):
+    """The warning about missing frames should name the cause."""
+    loop = _radar_loop(steps_past=1, steps_future=0, hours_future=0)
+    now = datetime(2026, 8, 9, 12, 0, 0, tzinfo=timezone.utc)
+
+    with patch(
+        "custom_components.dwd_weather.map_loop.get_time_last_5_min",
+        return_value=now,
+    ):
+        with patch.object(loop, "_get_image", side_effect=ConnectionError("HTTP 503")):
+            loop.update()
+
+    assert "Could not fetch 1 weather image(s)" in caplog.text
+    assert "HTTP 503" in caplog.text
 
 
 def test_future_image_loop_reuses_non_expired_model_cache():
