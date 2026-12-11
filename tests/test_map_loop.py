@@ -22,6 +22,16 @@ from simple_dwd_weatherforecast.dwdmap import (
 
 FETCH_WMS_IMAGE = "custom_components.dwd_weather.map_loop.fetch_wms_image"
 
+# The real check, the fixture below replaces it in all other tests
+_MODEL_RUN_PUBLISHED = FutureImageLoop._model_run_published
+
+
+@pytest.fixture(autouse=True)
+def no_model_run_check():
+    """Tests do not ask the WMS for model runs unless they say so."""
+    with patch.object(FutureImageLoop, "_model_run_published", return_value=False):
+        yield
+
 
 def test_future_image_loop_initialization():
     """Test initializing FutureImageLoop does not trigger synchronous fetches."""
@@ -681,7 +691,8 @@ def test_future_image_loop_reuses_non_expired_model_cache():
     model_cached = Image.new("RGB", (10, 10), color=(7, 7, 7))
     now_img = Image.new("RGB", (10, 10), color=(8, 8, 8))
 
-    loop._model_cache_time = now
+    loop._model_run = datetime(2026, 8, 9, 0, 0, 0, tzinfo=timezone.utc)
+    loop._model_run_checked = now
     loop._model_cache = {model_time: model_cached}
 
     with patch(
@@ -695,3 +706,146 @@ def test_future_image_loop_reuses_non_expired_model_cache():
     assert mock_fetch.call_args[0][0] == now
     assert loop._all_times == [now, model_time, model_time, model_time, model_time]
     assert len(loop._images) == len(loop._all_times)
+
+
+def _h(hour: int, minute: int = 0) -> datetime:
+    return datetime(2026, 12, 11, hour, minute, tzinfo=timezone.utc)
+
+
+def _model_loop() -> FutureImageLoop:
+    return FutureImageLoop(
+        minx=9.0,
+        miny=47.0,
+        maxx=15.0,
+        maxy=55.0,
+        map_types=[WeatherMapType.NIEDERSCHLAGSRADAR],
+        background_types=[],
+        steps_past=1,
+        steps_future=0,
+        hours_future=2,
+    )
+
+
+def _run_slots(loop, published: set, slots: list[datetime]) -> list[datetime]:
+    """Update the loop in the given slots, return the model frames it fetched."""
+    fetched: list[datetime] = []
+
+    def _fetch(date):
+        if date in loop._model_times:
+            fetched.append(date)
+        return Image.new("RGB", (10, 10), color=(date.hour, date.minute, 0))
+
+    with (
+        patch.object(
+            loop, "_model_run_published", side_effect=lambda run: run in published
+        ),
+        patch.object(loop, "_get_image_safe", side_effect=_fetch),
+    ):
+        for slot in slots:
+            with patch(
+                "custom_components.dwd_weather.map_loop.get_time_last_5_min",
+                return_value=slot,
+            ):
+                loop.update()
+    return sorted(fetched)
+
+
+def test_model_frames_are_kept_until_a_new_run_is_published():
+    """Model frames are fetched again for a new run only, not every hour."""
+    loop = _model_loop()
+    published = {_h(0)}
+
+    # The newest published run is found and all model frames are fetched
+    assert _run_slots(loop, published, [_h(8)]) == [_h(9), _h(10)]
+    assert loop._model_run == _h(0)
+
+    # Within the hour nothing is checked or fetched again
+    assert _run_slots(loop, published, [_h(8, 5), _h(8, 55)]) == []
+
+    # An hour later, still no new run: only the hour that enters the window
+    assert _run_slots(loop, published, [_h(9)]) == [_h(11)]
+
+    # The 06 UTC run is published: all model frames are fetched again
+    published.add(_h(6))
+    assert _run_slots(loop, published, [_h(10, 5)]) == [_h(11), _h(12)]
+    assert loop._model_run == _h(6)
+
+
+def test_model_run_check_asks_for_the_next_run_only():
+    """With a known run a single request checks for the next one."""
+    loop = _model_loop()
+    loop._model_run = _h(0)
+
+    with patch.object(loop, "_model_run_published", return_value=False) as check:
+        assert loop._latest_model_run(_h(9)) == _h(0)
+
+    check.assert_called_once_with(_h(6))
+
+
+def test_model_frames_are_fetched_hourly_without_an_answer():
+    """If the run cannot be checked, the frames are fetched every hour as before."""
+    loop = _model_loop()
+
+    with patch.object(loop, "_model_run_published", side_effect=OSError("down")):
+        loop._check_model_run(_h(8))
+        assert loop._model_run is None
+        loop._model_cache = {_h(9): Image.new("RGB", (10, 10))}
+
+        loop._check_model_run(_h(8, 30))
+        assert loop._model_cache != {}
+
+        loop._check_model_run(_h(9))
+        assert loop._model_cache == {}
+
+
+def test_model_frames_are_requested_from_the_known_run():
+    """All model frames come from the run the cache belongs to."""
+    loop = _model_loop()
+    loop._model_times = {_h(10)}
+
+    with patch(FETCH_WMS_IMAGE, return_value=Image.new("RGB", (4, 4))) as fetch:
+        loop._get_image(_h(10))
+        assert "DIM_REFERENCE_TIME" not in fetch.call_args[0][0]
+
+        loop._model_run = _h(6)
+        loop._get_image(_h(10))
+        assert "DIM_REFERENCE_TIME=2026-12-11T06:00:00.000Z" in fetch.call_args[0][0]
+
+        # Radar frames have no model run
+        loop._get_image(_h(9, 55))
+        assert "DIM_REFERENCE_TIME" not in fetch.call_args[0][0]
+
+
+@pytest.mark.parametrize(
+    ("answer", "published"),
+    [
+        (Image.new("RGB", (1, 1)), True),
+        (
+            WMSServiceException(
+                WMSServiceException.INVALID_DIMENSION_VALUE, "no match", "url"
+            ),
+            False,
+        ),
+    ],
+)
+def test_model_run_published_asks_for_a_single_pixel(answer, published):
+    """The check requests one pixel of the first hour of the run."""
+    loop = _model_loop()
+
+    with patch(FETCH_WMS_IMAGE, side_effect=[answer]) as fetch:
+        assert _MODEL_RUN_PUBLISHED(loop, _h(6)) is published
+
+    url = fetch.call_args[0][0]
+    assert "layers=dwd:Icon-eu_reg00625_fd_sl_TOTPREC01H" in url
+    assert "width=1&height=1" in url
+    assert "TIME=2026-12-11T07:00:00.0Z" in url
+    assert "DIM_REFERENCE_TIME=2026-12-11T06:00:00.000Z" in url
+
+
+def test_model_run_published_passes_on_other_errors():
+    """Other errors than an unknown run are errors of the check."""
+    loop = _model_loop()
+    error = WMSServiceException(WMSServiceException.LAYER_NOT_DEFINED, "x", "url")
+
+    with patch(FETCH_WMS_IMAGE, side_effect=error), pytest.raises(WMSServiceException):
+        _MODEL_RUN_PUBLISHED(loop, _h(6))
