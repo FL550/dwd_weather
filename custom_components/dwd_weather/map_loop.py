@@ -1,6 +1,6 @@
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 import logging
+import time
 from typing import Iterable
 
 from PIL import ImageFile
@@ -29,11 +29,29 @@ except (ImportError, ModuleNotFoundError):
 
 _LOGGER = logging.getLogger(__name__)
 
-# Number of parallel WMS fetch workers
-_FETCH_WORKERS = 5
+# Frames are fetched one after the other to keep the load on the DWD servers
+# low. Pause between two requests (seconds).
+_FETCH_PAUSE = 0.5
 
-# How long to cache model images before re-fetching (model runs update every ~3-6h)
-_MODEL_CACHE_TTL = timedelta(hours=1)
+# After this many failed requests in a row the server is probably overloaded.
+# The remaining frames of the slot are skipped and retried after _RETRY_COOLDOWN.
+_MAX_CONSECUTIVE_FAILURES = 3
+
+# Precipitation of the ICON-EU model, shown after the nowcast
+_MODEL_LAYER = "dwd:Icon-eu_reg00625_fd_sl_TOTPREC01H"
+
+# The WMS gets a new ICON-EU run every six hours (00, 06, 12, 18 UTC), published
+# some hours later. Between two runs the model frames do not change.
+_MODEL_RUN_INTERVAL = timedelta(hours=6)
+
+# How often to ask the WMS whether a new model run is published
+_MODEL_RUN_CHECK_INTERVAL = timedelta(hours=1)
+
+# How many runs to look back for the newest published one when none is known yet
+_MODEL_RUN_LOOKBACK = 4
+
+# DIM_REFERENCE_TIME needs milliseconds, unlike TIME the WMS refuses ".0Z"
+_REFERENCE_TIME_FORMAT = "%Y-%m-%dT%H:%M:%S.000Z"
 
 # DWD publishes a new nowcast raster every five minutes.
 _NOWCAST_CACHE_TTL = timedelta(minutes=5)
@@ -54,9 +72,11 @@ class FutureImageLoop:
     Caching strategy:
     - Past images (t < now):   Immutable observed radar data — cached forever until evicted from window.
     - Nowcast images (t > now, non-model): DWD recomputes with fresh radar every ~5 min — always re-fetched.
-    - Model images:            Only change on new ICON-EU model runs (~3-6h) — cached for _MODEL_CACHE_TTL.
+    - Model images:            Only change with a new ICON-EU run (every 6h) — cached until the
+                               hourly check finds a new run, see _check_model_run.
 
-    WMS fetches are parallelized using ThreadPoolExecutor to keep update time under ~15 seconds.
+    WMS fetches run one after the other with a short pause, so the DWD servers do not
+    get a burst of parallel requests. After repeated errors the slot is retried later.
     """
 
     def __init__(
@@ -115,9 +135,11 @@ class FutureImageLoop:
         # Cache for immutable past images (radar) — keyed by timestamp
         self._past_cache: dict[datetime, ImageFile.ImageFile] = {}
 
-        # Cache for model forecast images — only valid for _MODEL_CACHE_TTL
+        # Cache for model forecast images of the run in _model_run
         self._model_cache: dict[datetime, ImageFile.ImageFile] = {}
-        self._model_cache_time: datetime | None = None
+        # Model run the frames are requested from, None if it is not known
+        self._model_run: datetime | None = None
+        self._model_run_checked: datetime | None = None
 
         # Cache for nowcast images until the next five-minute publication slot.
         self._nowcast_cache: dict[datetime, tuple[datetime, ImageFile.ImageFile]] = {}
@@ -225,14 +247,8 @@ class FutureImageLoop:
                 unique_times.append(t)
 
         # --- Determine model cache validity ---
-        model_cache_expired = (
-            self._model_cache_time is None
-            or (now - self._model_cache_time) >= _MODEL_CACHE_TTL
-        )
-        if model_cache_expired:
-            _LOGGER.debug("Model image cache expired — will re-fetch all model frames")
-            self._model_cache.clear()
-            self._model_cache_time = now
+        if model_times:
+            self._check_model_run(now)
 
         # --- Classify each timestamp: cached or needs fetch ---
         already_have: dict[datetime, ImageFile.ImageFile] = {}
@@ -273,24 +289,33 @@ class FutureImageLoop:
             len(self._model_cache),
         )
 
-        # --- Fetch missing images in parallel ---
+        # --- Fetch missing images one after the other ---
         fetched: dict[datetime, ImageFile.ImageFile] = {}
         failed: list[datetime] = []
         self._fetch_errors.clear()
-        if to_fetch:
-            with ThreadPoolExecutor(max_workers=_FETCH_WORKERS) as executor:
-                futures = {
-                    executor.submit(self._get_image_safe, t): t for t in to_fetch
-                }
-                for future in as_completed(futures):
-                    t = futures[future]
-                    result = future.result()
-                    if result is _FRAME_NOT_PUBLISHED:
-                        not_published_times.add(t)
-                    elif result is not None:
-                        fetched[t] = result
-                    else:
-                        failed.append(t)
+        consecutive_failures = 0
+        for index, t in enumerate(to_fetch):
+            if consecutive_failures >= _MAX_CONSECUTIVE_FAILURES:
+                skipped = to_fetch[index:]
+                _LOGGER.debug(
+                    "Skipping %d weather image(s) after %d failed requests in a row",
+                    len(skipped),
+                    consecutive_failures,
+                )
+                failed.extend(skipped)
+                break
+            if index > 0 and _FETCH_PAUSE > 0:
+                time.sleep(_FETCH_PAUSE)
+            result = self._get_image_safe(t)
+            if result is _FRAME_NOT_PUBLISHED:
+                not_published_times.add(t)
+                consecutive_failures = 0
+            elif result is not None:
+                fetched[t] = result
+                consecutive_failures = 0
+            else:
+                failed.append(t)
+                consecutive_failures += 1
 
         if failed:
             reasons = sorted(
@@ -386,6 +411,68 @@ class FutureImageLoop:
         self._images = [new_images[t] for t in available_times]
         self._display_times = [actual_time_for.get(t, t) for t in available_times]
 
+    def _check_model_run(self, now: datetime) -> None:
+        """Drop the cached model frames once a new model run is published.
+
+        Asks the WMS once an hour. Without an answer the frames are fetched again,
+        so they are never older than an hour.
+        """
+        if (
+            self._model_run_checked is not None
+            and now - self._model_run_checked < _MODEL_RUN_CHECK_INTERVAL
+        ):
+            return
+        try:
+            run = self._latest_model_run(now)
+        except (OSError, TypeError, RuntimeError, LookupError) as e:
+            _LOGGER.debug("Could not check the model run: %s", e)
+            run = None
+        self._model_run_checked = now
+        if run is None or run != self._model_run:
+            _LOGGER.debug("Model run %s, fetching all model frames", run)
+            self._model_cache.clear()
+        self._model_run = run
+
+    def _latest_model_run(self, now: datetime) -> datetime:
+        """Return the newest model run the WMS has published."""
+        if self._model_run is not None:
+            # Usually a single request: is the run after the known one there?
+            run = self._model_run
+            while run + _MODEL_RUN_INTERVAL <= now and self._model_run_published(
+                run + _MODEL_RUN_INTERVAL
+            ):
+                run += _MODEL_RUN_INTERVAL
+            return run
+        run = now.replace(
+            hour=now.hour - now.hour % 6, minute=0, second=0, microsecond=0
+        )
+        for _ in range(_MODEL_RUN_LOOKBACK):
+            if self._model_run_published(run):
+                return run
+            run -= _MODEL_RUN_INTERVAL
+        raise LookupError("No published model run found")
+
+    def _model_run_published(self, run: datetime) -> bool:
+        """Ask the WMS whether a model run is published.
+
+        A request of a single pixel is enough: without the run the WMS answers with
+        an error instead of drawing a map.
+        """
+        url = (
+            f"{WMS_URL}?service=WMS&version=1.3.0&request=GetMap&layers={_MODEL_LAYER}"
+            f"&bbox={self._miny},{self._minx},{self._maxy},{self._maxx}"
+            f"&width=1&height=1&srs=EPSG:4326&styles=&format=image/png"
+            f"&TIME={(run + timedelta(hours=1)).strftime('%Y-%m-%dT%H:%M:00.0Z')}"
+            f"&DIM_REFERENCE_TIME={run.strftime(_REFERENCE_TIME_FORMAT)}"
+        )
+        try:
+            fetch_wms_image(url)
+        except WMSServiceException as e:
+            if e.code == WMSServiceException.INVALID_DIMENSION_VALUE:
+                return False
+            raise
+        return True
+
     def _images_equal(
         self,
         first: ImageFile.ImageFile,
@@ -458,7 +545,7 @@ class FutureImageLoop:
     def _get_image(self, date: datetime) -> ImageFile.ImageFile:
         # Determine if we should request the model forecast or radar/nowcast layer
         if date in self._model_times:
-            map_layers = "dwd:Icon-eu_reg00625_fd_sl_TOTPREC01H"
+            map_layers = _MODEL_LAYER
         else:
             map_layers = ",".join(
                 map_type.value if hasattr(map_type, "value") else str(map_type)
@@ -518,6 +605,10 @@ class FutureImageLoop:
         )
         if self._basemap is not None:
             url += "&transparent=true"
+        # All model frames from the same run, the one the cache belongs to
+        model_run = self._model_run
+        if date in self._model_times and model_run is not None:
+            url += f"&DIM_REFERENCE_TIME={model_run.strftime(_REFERENCE_TIME_FORMAT)}"
 
         _LOGGER.debug("Requesting WMS URL: %s", url)
         try:
