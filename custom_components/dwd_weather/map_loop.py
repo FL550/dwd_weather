@@ -1,6 +1,6 @@
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 import logging
+import time
 from typing import Iterable
 
 from PIL import ImageFile
@@ -29,8 +29,13 @@ except (ImportError, ModuleNotFoundError):
 
 _LOGGER = logging.getLogger(__name__)
 
-# Number of parallel WMS fetch workers
-_FETCH_WORKERS = 5
+# Frames are fetched one after the other to keep the load on the DWD servers
+# low. Pause between two requests (seconds).
+_FETCH_PAUSE = 0.5
+
+# After this many failed requests in a row the server is probably overloaded.
+# The remaining frames of the slot are skipped and retried after _RETRY_COOLDOWN.
+_MAX_CONSECUTIVE_FAILURES = 3
 
 # Precipitation of the ICON-EU model, shown after the nowcast
 _MODEL_LAYER = "dwd:Icon-eu_reg00625_fd_sl_TOTPREC01H"
@@ -70,7 +75,8 @@ class FutureImageLoop:
     - Model images:            Only change with a new ICON-EU run (every 6h) — cached until the
                                hourly check finds a new run, see _check_model_run.
 
-    WMS fetches are parallelized using ThreadPoolExecutor to keep update time under ~15 seconds.
+    WMS fetches run one after the other with a short pause, so the DWD servers do not
+    get a burst of parallel requests. After repeated errors the slot is retried later.
     """
 
     def __init__(
@@ -283,24 +289,33 @@ class FutureImageLoop:
             len(self._model_cache),
         )
 
-        # --- Fetch missing images in parallel ---
+        # --- Fetch missing images one after the other ---
         fetched: dict[datetime, ImageFile.ImageFile] = {}
         failed: list[datetime] = []
         self._fetch_errors.clear()
-        if to_fetch:
-            with ThreadPoolExecutor(max_workers=_FETCH_WORKERS) as executor:
-                futures = {
-                    executor.submit(self._get_image_safe, t): t for t in to_fetch
-                }
-                for future in as_completed(futures):
-                    t = futures[future]
-                    result = future.result()
-                    if result is _FRAME_NOT_PUBLISHED:
-                        not_published_times.add(t)
-                    elif result is not None:
-                        fetched[t] = result
-                    else:
-                        failed.append(t)
+        consecutive_failures = 0
+        for index, t in enumerate(to_fetch):
+            if consecutive_failures >= _MAX_CONSECUTIVE_FAILURES:
+                skipped = to_fetch[index:]
+                _LOGGER.debug(
+                    "Skipping %d weather image(s) after %d failed requests in a row",
+                    len(skipped),
+                    consecutive_failures,
+                )
+                failed.extend(skipped)
+                break
+            if index > 0 and _FETCH_PAUSE > 0:
+                time.sleep(_FETCH_PAUSE)
+            result = self._get_image_safe(t)
+            if result is _FRAME_NOT_PUBLISHED:
+                not_published_times.add(t)
+                consecutive_failures = 0
+            elif result is not None:
+                fetched[t] = result
+                consecutive_failures = 0
+            else:
+                failed.append(t)
+                consecutive_failures += 1
 
         if failed:
             reasons = sorted(

@@ -27,6 +27,13 @@ _MODEL_RUN_PUBLISHED = FutureImageLoop._model_run_published
 
 
 @pytest.fixture(autouse=True)
+def no_fetch_pause():
+    """Tests do not wait between two WMS requests."""
+    with patch("custom_components.dwd_weather.map_loop._FETCH_PAUSE", 0):
+        yield
+
+
+@pytest.fixture(autouse=True)
 def no_model_run_check():
     """Tests do not ask the WMS for model runs unless they say so."""
     with patch.object(FutureImageLoop, "_model_run_published", return_value=False):
@@ -849,3 +856,102 @@ def test_model_run_published_passes_on_other_errors():
 
     with patch(FETCH_WMS_IMAGE, side_effect=error), pytest.raises(WMSServiceException):
         _MODEL_RUN_PUBLISHED(loop, _h(6))
+
+
+def _sequential_loop(steps_past: int = 6) -> FutureImageLoop:
+    return FutureImageLoop(
+        minx=9.0,
+        miny=47.0,
+        maxx=15.0,
+        maxy=55.0,
+        map_types=["niederschlagsradar"],
+        background_types=[],
+        image_width=520,
+        image_height=580,
+        steps_past=steps_past,
+        steps_future=0,
+        hours_future=0,
+    )
+
+
+def test_future_image_loop_fetches_frames_one_after_the_other():
+    """Only one WMS request runs at a time, with a pause between two requests."""
+    loop = _sequential_loop(steps_past=4)
+    now = datetime(2026, 8, 9, 12, 0, 0, tzinfo=timezone.utc)
+    running = 0
+    max_running = 0
+    order = []
+
+    def _mock_fetch(date):
+        nonlocal running, max_running
+        running += 1
+        max_running = max(max_running, running)
+        order.append(date)
+        running -= 1
+        return Image.new("RGB", (10, 10))
+
+    with (
+        patch.object(loop, "_get_image_safe", side_effect=_mock_fetch),
+        patch(
+            "custom_components.dwd_weather.map_loop.get_time_last_5_min",
+            return_value=now,
+        ),
+        patch("custom_components.dwd_weather.map_loop._FETCH_PAUSE", 0.5),
+        patch("custom_components.dwd_weather.map_loop.time.sleep") as sleep,
+    ):
+        loop.update()
+
+    assert max_running == 1
+    assert order == [now - timedelta(minutes=5 * i) for i in range(3, -1, -1)]
+    # A pause between two requests, none before the first
+    assert sleep.call_count == 3
+    sleep.assert_called_with(0.5)
+
+
+def test_future_image_loop_stops_after_repeated_failures():
+    """After three failed requests in a row the rest of the slot is skipped."""
+    loop = _sequential_loop(steps_past=6)
+    now = datetime(2026, 8, 9, 12, 0, 0, tzinfo=timezone.utc)
+    requested = []
+
+    def _mock_fetch(date):
+        # Each request fails (None)
+        requested.append(date)
+
+    with (
+        patch.object(loop, "_get_image_safe", side_effect=_mock_fetch),
+        patch(
+            "custom_components.dwd_weather.map_loop.get_time_last_5_min",
+            return_value=now,
+        ),
+    ):
+        loop.update()
+
+    assert len(requested) == 3
+    assert loop._last_complete is False
+    assert loop.get_images() == []
+
+
+def test_future_image_loop_counts_only_failures_in_a_row():
+    """A successful request in between resets the failure count."""
+    loop = _sequential_loop(steps_past=6)
+    now = datetime(2026, 8, 9, 12, 0, 0, tzinfo=timezone.utc)
+    requested = []
+
+    def _mock_fetch(date):
+        requested.append(date)
+        # Every third request succeeds
+        if len(requested) % 3 == 0:
+            return Image.new("RGB", (10, 10))
+        return None
+
+    with (
+        patch.object(loop, "_get_image_safe", side_effect=_mock_fetch),
+        patch(
+            "custom_components.dwd_weather.map_loop.get_time_last_5_min",
+            return_value=now,
+        ),
+    ):
+        loop.update()
+
+    assert len(requested) == 6
