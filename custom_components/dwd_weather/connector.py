@@ -50,6 +50,7 @@ from simple_dwd_weatherforecast.dwdmap import MarkerShape
 #     AirQuality,
 # )
 from .map_loop import FutureImageLoop
+from .request_queue import QUEUE_MAPS, QUEUE_OPENDATA, async_run_queued
 
 from .const import (
     ATTR_FORECAST_APPARENT_TEMP,
@@ -374,6 +375,9 @@ class DWDWeatherData:
 
     async def async_update(self):
         """Async wrapper for update method."""
+        # Take the time before waiting in the request queue, so a wait across a
+        # minute boundary does not skip the full update of this ten minute slot
+        timestamp = datetime.now(timezone.utc)
         day_changed = False
         if self._reset_sunshine_accumulator_if_new_day():
             await self._async_save_sunshine_state()
@@ -402,7 +406,9 @@ class DWDWeatherData:
         #     except Exception as error:
         #         _LOGGER.warning("Failed to initialize air quality data: %s", error)
         try:
-            updated = await self._hass.async_add_executor_job(self._update)
+            updated = await async_run_queued(
+                self._hass, QUEUE_OPENDATA, self._update, timestamp
+            )
         except dwdforecast.ForecastDownloadError as error:
             # Downloads from opendata.dwd.de fail now and then; the next update retries
             raise UpdateFailed(
@@ -418,9 +424,10 @@ class DWDWeatherData:
             for entity in self.entities:
                 await entity.async_update_listeners(("daily", "hourly"))
 
-    def _update(self):
+    def _update(self, timestamp: datetime | None = None):
         """Get the latest data from DWD."""
-        timestamp = datetime.now(timezone.utc)
+        if timestamp is None:
+            timestamp = datetime.now(timezone.utc)
         forecast_only = self._initial_forecast_only
         details_pending = self._initial_details_pending
         # Update precipitation more often
@@ -1880,7 +1887,7 @@ class DWDMapData:
     async def async_update(self):
         """Async wrapper for update method."""
         _LOGGER.debug("map async_update")
-        return await self._hass.async_add_executor_job(self._update)
+        return await async_run_queued(self._hass, QUEUE_MAPS, self._update)
 
     def _update(self):
         if (
