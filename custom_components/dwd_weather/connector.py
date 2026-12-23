@@ -144,6 +144,14 @@ _LOGGER = logging.getLogger(__name__)
 
 SUNSHINE_STORAGE_VERSION = 1
 
+# The forecast is downloaded once per slot of this length
+FORECAST_UPDATE_SLOT = timedelta(minutes=10)
+
+
+def _forecast_update_slot(timestamp: datetime) -> int:
+    """Return the number of the forecast update slot the timestamp is in."""
+    return int(timestamp.timestamp() // FORECAST_UPDATE_SLOT.total_seconds())
+
 
 class DWDWeatherData:
     def __init__(self, hass, config_entry: ConfigEntry):
@@ -154,6 +162,8 @@ class DWDWeatherData:
         self.forecast = None
         self._report = None
         self.latest_update = None
+        # Slot of the last download attempt, so a failed one waits for the next slot
+        self._last_attempt_slot: int | None = None
         self.infos = {}
         self.entities = []
 
@@ -436,12 +446,17 @@ class DWDWeatherData:
         ):
             self._update_radar_precipitation()
 
+        # The polling interval is random, and with some intervals no poll ever falls
+        # into a minute divisible by ten. So check for a new slot, not for the minute.
+        slot = _forecast_update_slot(timestamp)
         if (
             not details_pending
-            and timestamp.minute % 10 != 0
             and self.latest_update is not None
+            and slot
+            in (_forecast_update_slot(self.latest_update), self._last_attempt_slot)
         ):
             return False
+        self._last_attempt_slot = slot
 
         _LOGGER.info("Updating {}".format(self._config[CONF_STATION_NAME]))
         current_hour_data = None

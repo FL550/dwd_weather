@@ -12,7 +12,10 @@ from homeassistant.components.weather import (
 )
 from homeassistant.components.weather.const import WeatherEntityFeature
 from homeassistant.core import HomeAssistant
-from simple_dwd_weatherforecast.dwdforecast import WeatherDataType
+from simple_dwd_weatherforecast.dwdforecast import (
+    ForecastDownloadError,
+    WeatherDataType,
+)
 
 from custom_components.dwd_weather.connector import DWDMapData, DWDWeatherData
 from custom_components.dwd_weather.const import (
@@ -162,7 +165,7 @@ def test_get_forecast_daily_does_not_add_hourly_precipitation_estimates(
 
 @pytest.mark.asyncio
 async def test_update_returns_false_when_refresh_not_due(mock_dwd_data):
-    """_update should short-circuit when minute is not refresh boundary."""
+    """_update should short-circuit when the ten minute slot is already done."""
     mock_dwd_data.latest_update = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
 
     with patch("custom_components.dwd_weather.connector.datetime") as mock_datetime:
@@ -171,6 +174,36 @@ async def test_update_returns_false_when_refresh_not_due(mock_dwd_data):
         )
 
         assert mock_dwd_data._update() is False
+
+
+@pytest.mark.parametrize("interval", [61, 75, 90, 119])
+def test_update_runs_once_per_slot_for_every_interval(mock_dwd_data, interval):
+    """Every ten minute slot gets one update, whatever the random interval is.
+
+    Polls every 75 s from xx:01:02 never fall into a minute divisible by ten.
+    """
+    start = datetime(2026, 1, 1, 12, 1, 2, tzinfo=timezone.utc)
+    mock_dwd_data.latest_update = start
+    polls = [start + timedelta(seconds=interval * n) for n in range(1, 120)]
+
+    updates = [poll for poll in polls if mock_dwd_data._update(poll)]
+
+    slots = [int(update.timestamp() // 600) for update in updates]
+    first, last = int(start.timestamp() // 600), int(polls[-1].timestamp() // 600)
+    assert slots == list(range(first + 1, last + 1))
+
+
+def test_failed_update_is_retried_in_next_slot(mock_dwd_data):
+    """A failed download is not repeated on every poll, only in the next slot."""
+    mock_dwd_data.latest_update = datetime(2026, 1, 1, 12, 5, tzinfo=timezone.utc)
+    mock_dwd_data.dwd_weather.update.side_effect = ForecastDownloadError("failed")
+
+    with pytest.raises(ForecastDownloadError):
+        mock_dwd_data._update(datetime(2026, 1, 1, 12, 10, 30, tzinfo=timezone.utc))
+    assert not mock_dwd_data._update(datetime(2026, 1, 1, 12, 12, tzinfo=timezone.utc))
+
+    mock_dwd_data.dwd_weather.update.side_effect = None
+    assert mock_dwd_data._update(datetime(2026, 1, 1, 12, 21, tzinfo=timezone.utc))
 
 
 @pytest.mark.asyncio
