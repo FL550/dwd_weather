@@ -1,4 +1,5 @@
 homeassistant
+habluetooth==7.2.1
 pip>=25.3
 ruff>=0.6.2
 pytest>=7.0
