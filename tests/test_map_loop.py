@@ -955,3 +955,73 @@ def test_future_image_loop_counts_only_failures_in_a_row():
         loop.update()
 
     assert len(requested) == 6
+
+
+def test_future_image_loop_pauses_all_maps_after_a_redirect():
+    """A redirect stops the slot at once and pauses later updates."""
+    from custom_components.dwd_weather.wms_backoff import WMS_BACKOFF
+
+    loop = _sequential_loop(steps_past=6)
+    now = datetime(2026, 8, 9, 12, 0, 0, tzinfo=timezone.utc)
+    requested = []
+
+    def _mock_fetch(date):
+        requested.append(date)
+        loop._fetch_errors[date] = WMSRedirectError("url", "")
+
+    with (
+        patch.object(loop, "_get_image_safe", side_effect=_mock_fetch),
+        patch(
+            "custom_components.dwd_weather.map_loop.get_time_last_5_min",
+            return_value=now,
+        ),
+    ):
+        loop.update()
+        assert len(requested) == 1
+        assert WMS_BACKOFF.active()
+
+        # The next slot does not ask the server while it pauses
+        with patch(
+            "custom_components.dwd_weather.map_loop.get_time_last_5_min",
+            return_value=now + timedelta(minutes=5),
+        ):
+            loop.update()
+        assert len(requested) == 1
+
+
+def test_future_image_loop_pauses_after_repeated_failures():
+    from custom_components.dwd_weather.wms_backoff import WMS_BACKOFF
+
+    loop = _sequential_loop(steps_past=6)
+    now = datetime(2026, 8, 9, 12, 0, 0, tzinfo=timezone.utc)
+
+    with (
+        patch.object(loop, "_get_image_safe", return_value=None),
+        patch(
+            "custom_components.dwd_weather.map_loop.get_time_last_5_min",
+            return_value=now,
+        ),
+    ):
+        loop.update()
+
+    assert WMS_BACKOFF.active()
+
+
+def test_future_image_loop_success_ends_the_pause():
+    from custom_components.dwd_weather.wms_backoff import WMS_BACKOFF
+
+    loop = _sequential_loop(steps_past=2)
+    now = datetime(2026, 8, 9, 12, 0, 0, tzinfo=timezone.utc)
+    WMS_BACKOFF.failed("repeated errors", now - timedelta(hours=1))
+
+    with (
+        patch.object(loop, "_get_image_safe", return_value=Image.new("RGB", (10, 10))),
+        patch(
+            "custom_components.dwd_weather.map_loop.get_time_last_5_min",
+            return_value=now,
+        ),
+        patch.object(WMS_BACKOFF, "succeeded", wraps=WMS_BACKOFF.succeeded) as ok,
+    ):
+        loop.update()
+
+    ok.assert_called_once()

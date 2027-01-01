@@ -50,6 +50,7 @@ from simple_dwd_weatherforecast.dwdmap import MarkerShape
 #     AirQuality,
 # )
 from .map_loop import FutureImageLoop
+from .wms_backoff import SERVER_ERRORS, WMS_BACKOFF
 from .request_queue import QUEUE_MAPS, QUEUE_OPENDATA, async_run_queued
 
 from .const import (
@@ -1910,8 +1911,17 @@ class DWDMapData:
             == CONF_MAP_FOREGROUND_PRECIPITATION
         ):
             self._update_loop()
+        elif WMS_BACKOFF.active():
+            _LOGGER.debug("Skipping map update while the DWD map server pauses")
         else:
-            self._update_single()
+            try:
+                fetched = self._update_single()
+            except SERVER_ERRORS as error:
+                # Fails this update; the pause keeps the next ones quiet
+                WMS_BACKOFF.failed(error)
+                raise
+            if fetched:
+                WMS_BACKOFF.succeeded()
         self.last_update_time = datetime.now(timezone.utc)
 
     def _update_loop(self):
@@ -2153,12 +2163,13 @@ class DWDMapData:
         self._daily_pending = (key, run if published else None, now)
         return False
 
-    def _update_single(self):
+    def _update_single(self) -> bool:
+        """Fetch a static map. Returns True if it was requested from the DWD."""
         # prevent distortion of map
         if self._height and self._width:
             if self._daily_map_unchanged():
                 _LOGGER.debug("Daily map is unchanged, nothing to fetch")
-                return
+                return False
             width = round(self._height / 1.115)
             markers = []
             if self._configdata[CONF_MAP_HOMEMARKER]:
@@ -2233,6 +2244,8 @@ class DWDMapData:
                     self._daily_fetched_at,
                 ) = self._daily_pending
                 self._daily_pending = None
+            return True
+        return False
 
     def get_image(self):
         buf = BytesIO()

@@ -9,6 +9,7 @@ from simple_dwd_weatherforecast.dwdmap import (
     WMS_URL,
     ImageBoundaries,
     Marker,
+    WMSRedirectError,
     WMSServiceException,
     WeatherBackgroundMapType,
     WeatherMapType,
@@ -27,6 +28,11 @@ except (ImportError, ModuleNotFoundError):
     except (ImportError, ModuleNotFoundError):
         CONF_MAP_DEFAULT_WMS_STYLE = "niederschlagsradar"
 
+try:
+    from .wms_backoff import WMS_BACKOFF
+except ImportError:
+    from wms_backoff import WMS_BACKOFF
+
 _LOGGER = logging.getLogger(__name__)
 
 # Frames are fetched one after the other to keep the load on the DWD servers
@@ -34,7 +40,8 @@ _LOGGER = logging.getLogger(__name__)
 _FETCH_PAUSE = 0.5
 
 # After this many failed requests in a row the server is probably overloaded.
-# The remaining frames of the slot are skipped and retried after _RETRY_COOLDOWN.
+# The remaining frames of the slot are skipped and all map requests pause, see
+# wms_backoff.py.
 _MAX_CONSECUTIVE_FAILURES = 3
 
 # Precipitation of the ICON-EU model, shown after the nowcast
@@ -181,6 +188,10 @@ class FutureImageLoop:
             return
 
         attempt_time = datetime.now(timezone.utc)
+        if WMS_BACKOFF.active(attempt_time):
+            _LOGGER.debug("Skipping map loop update while the DWD map server pauses")
+            return
+
         if (
             self._last_now == now
             and self._last_attempt is not None
@@ -294,16 +305,9 @@ class FutureImageLoop:
         failed: list[datetime] = []
         self._fetch_errors.clear()
         consecutive_failures = 0
+        # Set when the server blocks or keeps failing, then all maps pause
+        server_error: BaseException | str | None = None
         for index, t in enumerate(to_fetch):
-            if consecutive_failures >= _MAX_CONSECUTIVE_FAILURES:
-                skipped = to_fetch[index:]
-                _LOGGER.debug(
-                    "Skipping %d weather image(s) after %d failed requests in a row",
-                    len(skipped),
-                    consecutive_failures,
-                )
-                failed.extend(skipped)
-                break
             if index > 0 and _FETCH_PAUSE > 0:
                 time.sleep(_FETCH_PAUSE)
             result = self._get_image_safe(t)
@@ -316,6 +320,27 @@ class FutureImageLoop:
             else:
                 failed.append(t)
                 consecutive_failures += 1
+                error = self._fetch_errors.get(t)
+                # A redirect means the server does not serve us right now.
+                if isinstance(error, WMSRedirectError):
+                    server_error = error
+                elif consecutive_failures >= _MAX_CONSECUTIVE_FAILURES:
+                    server_error = error or "repeated errors"
+            if server_error is not None:
+                skipped = to_fetch[index + 1 :]
+                if skipped:
+                    _LOGGER.debug(
+                        "Skipping %d weather image(s) after %d failed request(s) in a row",
+                        len(skipped),
+                        consecutive_failures,
+                    )
+                failed.extend(skipped)
+                break
+
+        if server_error is not None:
+            WMS_BACKOFF.failed(server_error)
+        elif fetched:
+            WMS_BACKOFF.succeeded()
 
         if failed:
             reasons = sorted(

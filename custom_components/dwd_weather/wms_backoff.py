@@ -1,0 +1,85 @@
+"""Pause all requests to the DWD map server while it blocks or fails them.
+
+maps.dwd.de redirects requests it does not want to serve (see issue #332) and
+fails under load with timeouts or server errors. Repeating the requests every
+few minutes only adds to that load. After such an answer all maps pause for 15
+minutes, then for 30 and at most 60 minutes while the errors go on. The pause is
+shared by all map entries because they all use the same server.
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+from datetime import UTC, datetime, timedelta
+
+from simple_dwd_weatherforecast.dwdmap import WMSRedirectError, WMSServiceException
+
+_LOGGER = logging.getLogger(__name__)
+
+BACKOFF_STEPS = (
+    timedelta(minutes=15),
+    timedelta(minutes=30),
+    timedelta(minutes=60),
+)
+
+# Errors that come from the server or the connection to it. WMSServiceException
+# covers errors reported by the Geoserver itself, e.g. an OutOfMemoryError.
+# ConnectionError, the errors of requests and timeouts are all OSErrors.
+SERVER_ERRORS = (OSError, WMSServiceException)
+
+
+class WMSBackoff:
+    """Shared pause for requests to the DWD map server."""
+
+    def __init__(self) -> None:
+        """Initialize without a pause."""
+        self._lock = threading.Lock()
+        self._level = 0
+        self._until: datetime | None = None
+
+    def active(self, now: datetime | None = None) -> bool:
+        """Return True while requests to the map server should pause."""
+        now = now or datetime.now(UTC)
+        with self._lock:
+            return self._until is not None and now < self._until
+
+    def failed(self, error: BaseException | str, now: datetime | None = None) -> None:
+        """Start or extend the pause after a blocked or failed request."""
+        now = now or datetime.now(UTC)
+        with self._lock:
+            if self._until is not None and now < self._until:
+                # Requests that were already running when the pause started
+                return
+            step = BACKOFF_STEPS[min(self._level, len(BACKOFF_STEPS) - 1)]
+            self._level += 1
+            self._until = now + step
+        kind = (
+            "redirects (blocks) the requests"
+            if isinstance(error, WMSRedirectError)
+            else "fails"
+        )
+        _LOGGER.warning(
+            "DWD map server %s, pausing all map requests for %d minutes: %s",
+            kind,
+            step.total_seconds() // 60,
+            error,
+        )
+
+    def succeeded(self) -> None:
+        """End the pause after a request went through."""
+        with self._lock:
+            had_pause = self._level > 0
+            self._level = 0
+            self._until = None
+        if had_pause:
+            _LOGGER.info("DWD map server answers again, map requests resume")
+
+    def reset(self) -> None:
+        """Forget all failures, e.g. in tests."""
+        with self._lock:
+            self._level = 0
+            self._until = None
+
+
+WMS_BACKOFF = WMSBackoff()

@@ -6,7 +6,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from PIL import Image
 from pytest_homeassistant.common import MockConfigEntry
-from simple_dwd_weatherforecast.dwdmap import WMSServiceException
+from simple_dwd_weatherforecast.dwdmap import WMSRedirectError, WMSServiceException
 
 from custom_components.dwd_weather.connector import DWDMapData
 from custom_components.dwd_weather.const import (
@@ -24,6 +24,7 @@ from custom_components.dwd_weather.const import (
     CONF_MAP_TYPE,
     CONF_MAP_TYPE_GERMANY,
 )
+from custom_components.dwd_weather.wms_backoff import WMS_BACKOFF
 
 CONNECTOR = "custom_components.dwd_weather.connector"
 
@@ -223,3 +224,28 @@ def test_other_static_maps_are_fetched_every_time(dwd):
 
     assert dwd.maps == 2
     assert dwd.checks == []
+
+
+def test_static_map_pauses_after_a_redirect():
+    """A blocked static map pauses the next updates instead of asking again."""
+    data = _map_data(CONF_MAP_FOREGROUND_POLLENFLUG)
+    redirect = WMSRedirectError("url", "")
+
+    with patch(f"{CONNECTOR}.dwdmap.get_germany", side_effect=redirect) as get:
+        with pytest.raises(WMSRedirectError):
+            data._update()
+        assert WMS_BACKOFF.active()
+
+        data._update()
+        data._update()
+        assert get.call_count == 1
+
+
+def test_static_map_success_ends_the_pause(dwd):
+    data = _map_data(CONF_MAP_FOREGROUND_POLLENFLUG)
+    WMS_BACKOFF.failed("repeated errors", datetime(2026, 1, 1, tzinfo=UTC))
+
+    data._update()
+
+    assert dwd.maps == 1
+    assert not WMS_BACKOFF.active()
