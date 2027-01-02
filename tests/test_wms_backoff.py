@@ -99,3 +99,16 @@ def test_redirect_is_logged_as_block(no_jitter, caplog):
 
     assert "redirects (blocks) the requests" in caplog.text
     assert "15 minutes" in caplog.text
+
+
+def test_status_tells_block_and_end_of_pause(no_jitter):
+    backoff = WMSBackoff()
+    assert backoff.status() is None
+
+    backoff.failed(WMSRedirectError("url", ""), START)
+    status = backoff.status()
+    assert status.blocked
+    assert status.until == START + timedelta(minutes=15)
+
+    backoff.succeeded()
+    assert backoff.status() is None

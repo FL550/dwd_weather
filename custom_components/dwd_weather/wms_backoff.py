@@ -16,6 +16,7 @@ from __future__ import annotations
 import logging
 import random
 import threading
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
 from simple_dwd_weatherforecast.dwdmap import WMSRedirectError, WMSServiceException
@@ -37,6 +38,16 @@ JITTER = 0.5
 SERVER_ERRORS = (OSError, WMSServiceException)
 
 
+@dataclass(frozen=True)
+class WMSServerStatus:
+    """What the map server did last, for a notice on the map image."""
+
+    # True if the server redirected (blocked) the requests, False if they failed
+    blocked: bool
+    # End of the current pause, in the past while the next try is pending
+    until: datetime
+
+
 class WMSBackoff:
     """Shared pause for requests to the DWD map server."""
 
@@ -45,6 +56,14 @@ class WMSBackoff:
         self._lock = threading.Lock()
         self._level = 0
         self._until: datetime | None = None
+        self._blocked = False
+
+    def status(self) -> WMSServerStatus | None:
+        """Return the state of the map server while it blocks or fails, else None."""
+        with self._lock:
+            if self._until is None:
+                return None
+            return WMSServerStatus(blocked=self._blocked, until=self._until)
 
     def active(self, now: datetime | None = None) -> bool:
         """Return True while requests to the map server should pause."""
@@ -72,6 +91,7 @@ class WMSBackoff:
             step *= random.uniform(1, 1 + JITTER)
             self._level += 1
             self._until = now + step
+            self._blocked = isinstance(error, WMSRedirectError)
         kind = (
             "redirects (blocks) the requests"
             if isinstance(error, WMSRedirectError)
@@ -90,6 +110,7 @@ class WMSBackoff:
             had_pause = self._level > 0
             self._level = 0
             self._until = None
+            self._blocked = False
         if had_pause:
             _LOGGER.info("DWD map server answers again, map requests resume")
 
@@ -98,6 +119,7 @@ class WMSBackoff:
         with self._lock:
             self._level = 0
             self._until = None
+            self._blocked = False
 
 
 WMS_BACKOFF = WMSBackoff()
