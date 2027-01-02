@@ -34,6 +34,16 @@ def auto_enable_custom_integrations(enable_custom_integrations):
     yield
 
 
+@pytest.fixture(autouse=True)
+def reset_wms_backoff():
+    """Every test starts without a pause of the map requests."""
+    from custom_components.dwd_weather.wms_backoff import WMS_BACKOFF
+
+    WMS_BACKOFF.reset()
+    yield
+    WMS_BACKOFF.reset()
+
+
 @pytest.fixture(name="skip_notifications", autouse=True)
 def skip_notifications_fixture():
     """Skip notification calls."""

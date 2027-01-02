@@ -7,6 +7,7 @@ import re
 import time
 from typing import Any
 import PIL
+import PIL.Image
 import PIL.ImageDraw
 from markdownify import markdownify
 from homeassistant.config_entries import ConfigEntry
@@ -50,6 +51,7 @@ from simple_dwd_weatherforecast.dwdmap import MarkerShape
 #     AirQuality,
 # )
 from .map_loop import FutureImageLoop
+from .wms_backoff import SERVER_ERRORS, WMS_BACKOFF, WMSServerStatus
 from .request_queue import QUEUE_MAPS, QUEUE_OPENDATA, async_run_queued
 
 from .const import (
@@ -1910,8 +1912,17 @@ class DWDMapData:
             == CONF_MAP_FOREGROUND_PRECIPITATION
         ):
             self._update_loop()
+        elif WMS_BACKOFF.active():
+            _LOGGER.debug("Skipping map update while the DWD map server pauses")
         else:
-            self._update_single()
+            try:
+                fetched = self._update_single()
+            except SERVER_ERRORS as error:
+                # Fails this update; the pause keeps the next ones quiet
+                WMS_BACKOFF.failed(error)
+                raise
+            if fetched:
+                WMS_BACKOFF.succeeded()
         self.last_update_time = datetime.now(timezone.utc)
 
     def _update_loop(self):
@@ -2153,12 +2164,13 @@ class DWDMapData:
         self._daily_pending = (key, run if published else None, now)
         return False
 
-    def _update_single(self):
+    def _update_single(self) -> bool:
+        """Fetch a static map. Returns True if it was requested from the DWD."""
         # prevent distortion of map
         if self._height and self._width:
             if self._daily_map_unchanged():
                 _LOGGER.debug("Daily map is unchanged, nothing to fetch")
-                return
+                return False
             width = round(self._height / 1.115)
             markers = []
             if self._configdata[CONF_MAP_HOMEMARKER]:
@@ -2233,6 +2245,8 @@ class DWDMapData:
                     self._daily_fetched_at,
                 ) = self._daily_pending
                 self._daily_pending = None
+            return True
+        return False
 
     def get_image(self):
         buf = BytesIO()
@@ -2260,8 +2274,18 @@ class DWDMapData:
         else:
             image = self._image
 
+        server_status = WMS_BACKOFF.status()
         if image is None:
-            return None
+            if server_status is None or not (self._width and self._height):
+                return None
+            # Nothing to show yet: an empty map that carries the notice
+            image = PIL.Image.new(
+                "RGB",
+                (self._width, self._height),
+                (28, 28, 28)
+                if self._configdata.get(CONF_MAP_DARK_MODE)
+                else (235, 235, 235),
+            )
 
         if image:
             image = image.copy()
@@ -2461,8 +2485,59 @@ class DWDMapData:
                         fill=accent_color,
                     )
 
+            if server_status is not None:
+                self._draw_server_notice(image, server_status)
+
             image.save(buf, format="PNG")  # type: ignore()
         return buf.getvalue()
+
+    def _server_notice(self, status: WMSServerStatus) -> tuple[str, str]:
+        """Return the two lines of the notice, in German or English."""
+        german = (self._hass.config.language or "").startswith("de")
+        pending = status.until <= datetime.now(timezone.utc)
+        until = dt.as_local(status.until).strftime("%H:%M")
+        if german:
+            first = (
+                "DWD lehnt Kartenabrufe ab"
+                if status.blocked
+                else "DWD-Kartenserver gestört"
+            )
+            second = (
+                "Neuer Versuch läuft"
+                if pending
+                else f"Neuer Versuch um {until}, Bilder nicht aktuell"
+            )
+        else:
+            first = (
+                "DWD blocks map requests"
+                if status.blocked
+                else "DWD map server unavailable"
+            )
+            second = (
+                "Retrying now"
+                if pending
+                else f"Next try at {until}, images are not current"
+            )
+        return first, second
+
+    def _draw_server_notice(self, image, status: WMSServerStatus) -> None:
+        """Draw a notice at the bottom of the image while the server pauses."""
+        lines = self._server_notice(status)
+        draw = PIL.ImageDraw.ImageDraw(image)
+        font_size = max(12, min(22, image.size[0] // 24))
+        line_height = int(font_size * 1.3)
+        padding = 6
+        top = image.size[1] - 2 * line_height - 2 * padding
+        draw.rectangle(
+            (0, top, image.size[0], image.size[1]), fill=(180, 30, 30)
+        )
+        for index, line in enumerate(lines):
+            draw.text(
+                (padding + 2, top + padding + index * line_height),
+                line,
+                fill=(255, 255, 255),
+                font_size=font_size,
+            )
 
     def map_maptype(
         self, map_type

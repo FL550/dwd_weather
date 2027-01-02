@@ -955,3 +955,160 @@ def test_future_image_loop_counts_only_failures_in_a_row():
         loop.update()
 
     assert len(requested) == 6
+
+
+def test_future_image_loop_pauses_all_maps_after_a_redirect():
+    """A redirect stops the slot at once and pauses later updates."""
+    from custom_components.dwd_weather.wms_backoff import WMS_BACKOFF
+
+    loop = _sequential_loop(steps_past=6)
+    now = datetime(2026, 8, 9, 12, 0, 0, tzinfo=timezone.utc)
+    requested = []
+
+    def _mock_fetch(date):
+        requested.append(date)
+        loop._fetch_errors[date] = WMSRedirectError("url", "")
+
+    with (
+        patch.object(loop, "_get_image_safe", side_effect=_mock_fetch),
+        patch(
+            "custom_components.dwd_weather.map_loop.get_time_last_5_min",
+            return_value=now,
+        ),
+    ):
+        loop.update()
+        assert len(requested) == 1
+        assert WMS_BACKOFF.active()
+
+        # The next slot does not ask the server while it pauses
+        with patch(
+            "custom_components.dwd_weather.map_loop.get_time_last_5_min",
+            return_value=now + timedelta(minutes=5),
+        ):
+            loop.update()
+        assert len(requested) == 1
+
+
+def test_future_image_loop_pauses_after_repeated_failures():
+    from custom_components.dwd_weather.wms_backoff import WMS_BACKOFF
+
+    loop = _sequential_loop(steps_past=6)
+    now = datetime(2026, 8, 9, 12, 0, 0, tzinfo=timezone.utc)
+
+    with (
+        patch.object(loop, "_get_image_safe", return_value=None),
+        patch(
+            "custom_components.dwd_weather.map_loop.get_time_last_5_min",
+            return_value=now,
+        ),
+    ):
+        loop.update()
+
+    assert WMS_BACKOFF.active()
+
+
+def test_future_image_loop_success_ends_the_pause():
+    from custom_components.dwd_weather.wms_backoff import WMS_BACKOFF
+
+    loop = _sequential_loop(steps_past=2)
+    now = datetime(2026, 8, 9, 12, 0, 0, tzinfo=timezone.utc)
+    WMS_BACKOFF.failed("repeated errors", now - timedelta(hours=1))
+
+    with (
+        patch.object(loop, "_get_image_safe", return_value=Image.new("RGB", (10, 10))),
+        patch(
+            "custom_components.dwd_weather.map_loop.get_time_last_5_min",
+            return_value=now,
+        ),
+        patch.object(WMS_BACKOFF, "succeeded", wraps=WMS_BACKOFF.succeeded) as ok,
+    ):
+        loop.update()
+
+    ok.assert_called_once()
+
+
+def _update_loop_at(loop, now, fetch):
+    with (
+        patch.object(loop, "_get_image_safe", side_effect=fetch),
+        patch(
+            "custom_components.dwd_weather.map_loop.get_time_last_5_min",
+            return_value=now,
+        ),
+    ):
+        loop.update()
+
+
+def test_future_image_loop_sends_a_single_probe_after_a_pause():
+    """After a pause only the current frame is requested first."""
+    from custom_components.dwd_weather.wms_backoff import WMS_BACKOFF
+
+    loop = _sequential_loop(steps_past=6)
+    now = datetime(2026, 8, 9, 12, 0, 0, tzinfo=timezone.utc)
+    # The pause is over, no request went through since
+    WMS_BACKOFF.failed(
+        "repeated errors", datetime.now(timezone.utc) - timedelta(hours=2)
+    )
+    requested = []
+
+    def _mock_fetch(date):
+        requested.append(date)
+        return Image.new("RGB", (10, 10))
+
+    _update_loop_at(loop, now, _mock_fetch)
+
+    assert requested == [now]
+    assert not WMS_BACKOFF.probing()
+    assert loop._last_complete is False
+
+
+def test_future_image_loop_failed_probe_starts_the_next_pause():
+    from custom_components.dwd_weather.wms_backoff import WMS_BACKOFF
+
+    loop = _sequential_loop(steps_past=6)
+    now = datetime(2026, 8, 9, 12, 0, 0, tzinfo=timezone.utc)
+    WMS_BACKOFF.failed(
+        "repeated errors", datetime.now(timezone.utc) - timedelta(hours=2)
+    )
+    requested = []
+
+    def _mock_fetch(date):
+        # Fails without a redirect (None)
+        requested.append(date)
+
+    _update_loop_at(loop, now, _mock_fetch)
+
+    assert len(requested) == 1
+    assert WMS_BACKOFF.active()
+
+
+def test_future_image_loop_catches_up_missed_frames_over_several_updates():
+    """After a gap the loop fetches at most two missed past frames per update."""
+    loop = _sequential_loop(steps_past=6)
+    start = datetime(2026, 8, 9, 12, 0, 0, tzinfo=timezone.utc)
+    requested = []
+
+    def _mock_fetch(date):
+        requested.append(date)
+        return Image.new("RGB", (10, 10))
+
+    # First fill: the whole window at once
+    _update_loop_at(loop, start, _mock_fetch)
+    assert len(requested) == 6
+
+    # 30 minutes later all past frames are missing: now and two past frames
+    later = start + timedelta(minutes=30)
+    requested.clear()
+    _update_loop_at(loop, later, _mock_fetch)
+    assert sorted(requested) == [
+        later - timedelta(minutes=10),
+        later - timedelta(minutes=5),
+        later,
+    ]
+    assert loop._last_complete is False
+    # Missing frames show the nearest image meanwhile
+    assert len(loop.get_images()) == 6
+
+    # The next slot fetches its new frames and two more of the missed ones
+    requested.clear()
+    _update_loop_at(loop, later + timedelta(minutes=5), _mock_fetch)
+    assert len(requested) == 3

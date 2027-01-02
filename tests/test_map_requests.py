@@ -6,7 +6,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from PIL import Image
 from pytest_homeassistant.common import MockConfigEntry
-from simple_dwd_weatherforecast.dwdmap import WMSServiceException
+from simple_dwd_weatherforecast.dwdmap import WMSRedirectError, WMSServiceException
 
 from custom_components.dwd_weather.connector import DWDMapData
 from custom_components.dwd_weather.const import (
@@ -24,6 +24,7 @@ from custom_components.dwd_weather.const import (
     CONF_MAP_TYPE,
     CONF_MAP_TYPE_GERMANY,
 )
+from custom_components.dwd_weather.wms_backoff import WMS_BACKOFF
 
 CONNECTOR = "custom_components.dwd_weather.connector"
 
@@ -223,3 +224,109 @@ def test_other_static_maps_are_fetched_every_time(dwd):
 
     assert dwd.maps == 2
     assert dwd.checks == []
+
+
+def test_static_map_pauses_after_a_redirect():
+    """A blocked static map pauses the next updates instead of asking again."""
+    data = _map_data(CONF_MAP_FOREGROUND_POLLENFLUG)
+    redirect = WMSRedirectError("url", "")
+
+    with patch(f"{CONNECTOR}.dwdmap.get_germany", side_effect=redirect) as get:
+        with pytest.raises(WMSRedirectError):
+            data._update()
+        assert WMS_BACKOFF.active()
+
+        data._update()
+        data._update()
+        assert get.call_count == 1
+
+
+def test_static_map_success_ends_the_pause(dwd):
+    data = _map_data(CONF_MAP_FOREGROUND_POLLENFLUG)
+    WMS_BACKOFF.failed("repeated errors", datetime(2026, 1, 1, tzinfo=UTC))
+
+    data._update()
+
+    assert dwd.maps == 1
+    assert not WMS_BACKOFF.active()
+
+
+_NOTICE_RED = (180, 30, 30)
+
+
+def _png_pixel(png: bytes, xy):
+    from io import BytesIO
+
+    return Image.open(BytesIO(png)).convert("RGB").getpixel(xy)
+
+
+def _static_with_image(language: str = "de") -> DWDMapData:
+    data = _map_data(CONF_MAP_FOREGROUND_POLLENFLUG)
+    data._hass.config.language = language
+    data._image = Image.new("RGB", (520, 580), (0, 90, 0))
+    return data
+
+
+def test_map_image_has_no_notice_while_the_server_answers():
+    png = _static_with_image().get_image()
+
+    assert _png_pixel(png, (260, 575)) == (0, 90, 0)
+
+
+def test_map_image_shows_a_notice_while_the_server_pauses():
+    data = _static_with_image()
+    WMS_BACKOFF.failed(WMSRedirectError("url", ""))
+
+    png = data.get_image()
+
+    assert _png_pixel(png, (260, 575)) == _NOTICE_RED
+    # The upper part of the map stays visible
+    assert _png_pixel(png, (260, 100)) == (0, 90, 0)
+
+
+def test_map_image_without_data_shows_only_the_notice():
+    """Instead of no image (camera keeps loading) the notice is shown."""
+    data = _map_data(CONF_MAP_FOREGROUND_POLLENFLUG)
+    data._hass.config.language = "en"
+    WMS_BACKOFF.failed(ConnectionError("HTTP 503"))
+
+    png = data.get_image()
+
+    assert png is not None
+    assert _png_pixel(png, (260, 575)) == _NOTICE_RED
+
+
+def test_map_image_without_data_and_without_notice_is_none():
+    data = _map_data(CONF_MAP_FOREGROUND_POLLENFLUG)
+    assert data.get_image() is None
+
+
+@pytest.mark.parametrize(
+    ("language", "blocked", "expected"),
+    [
+        ("de", True, "DWD lehnt Kartenabrufe ab"),
+        ("de", False, "DWD-Kartenserver gestört"),
+        ("en", True, "DWD blocks map requests"),
+        ("en-GB", False, "DWD map server unavailable"),
+    ],
+)
+def test_server_notice_text(language, blocked, expected):
+    data = _static_with_image(language)
+    error = WMSRedirectError("url", "") if blocked else ConnectionError()
+    with patch(
+        "custom_components.dwd_weather.wms_backoff.random.uniform", return_value=1.0
+    ):
+        WMS_BACKOFF.failed(error)
+    status = WMS_BACKOFF.status()
+
+    first, second = data._server_notice(status)
+
+    assert first == expected
+    assert ("Neuer Versuch um" if language == "de" else "Next try at") in second
+
+
+def test_server_notice_while_the_next_try_is_pending():
+    data = _static_with_image("de")
+    WMS_BACKOFF.failed("repeated errors", datetime(2026, 1, 1, tzinfo=UTC))
+
+    assert data._server_notice(WMS_BACKOFF.status())[1] == "Neuer Versuch läuft"
