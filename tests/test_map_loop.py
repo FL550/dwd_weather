@@ -242,6 +242,53 @@ def test_future_image_loop_reuses_nowcast_frames_across_slots():
     )
 
 
+def test_future_image_loop_does_not_show_old_nowcast_as_past_frame():
+    """A forecast frame is replaced by the radar image once its time has passed.
+
+    Without an update in between (e.g. during a pause) the cached nowcast frame
+    of a past slot is still the old forecast. Shown among the past frames, the
+    rain jumps back and forth in the loop.
+    """
+    loop = FutureImageLoop(
+        minx=9.0,
+        miny=47.0,
+        maxx=15.0,
+        maxy=55.0,
+        map_types=["niederschlagsradar"],
+        background_types=[],
+        steps_past=4,
+        steps_future=2,
+        hours_future=0,
+    )
+
+    first_now = datetime(2026, 8, 9, 12, 0, 0, tzinfo=timezone.utc)
+    # Two slots without an update
+    second_now = first_now + timedelta(minutes=15)
+    forecast = Image.new("RGB", (10, 10), "red")
+    radar = Image.new("RGB", (10, 10), "blue")
+
+    with patch(
+        "custom_components.dwd_weather.map_loop.get_time_last_5_min",
+        side_effect=[first_now, second_now],
+    ):
+        with patch.object(
+            loop,
+            "_get_image_safe",
+            side_effect=lambda t: forecast if t > first_now else radar,
+        ):
+            loop.update()
+        with patch.object(loop, "_get_image_safe", return_value=radar) as mock_fetch:
+            loop.update()
+
+    fetched = {call.args[0] for call in mock_fetch.call_args_list}
+    # The former nowcast frames 12:05 and 12:10 are past frames now
+    assert first_now + timedelta(minutes=5) in fetched
+    assert first_now + timedelta(minutes=10) in fetched
+    for slot, image in zip(loop._all_times, loop.get_images()):
+        if slot <= second_now:
+            assert image is radar, slot
+
+
 def test_future_image_loop_cools_down_incomplete_unchanged_slot():
     """An incomplete loop should not retry on every coordinator tick."""
     loop = FutureImageLoop(

@@ -71,7 +71,9 @@ class FutureImageLoop:
 
     Caching strategy:
     - Past images (t < now):   Immutable observed radar data — cached forever until evicted from window.
-    - Nowcast images (t > now, non-model): DWD recomputes with fresh radar every ~5 min — always re-fetched.
+    - Nowcast images (t > now, non-model): DWD recomputes with fresh radar every ~5 min — cached until
+                               the next publication. Once t has passed they are replaced by the
+                               observed radar image, a forecast is never shown as a past frame.
     - Model images:            Only change with a new ICON-EU run (every 6h) — cached until the
                                hourly check finds a new run, see _check_model_run.
 
@@ -258,13 +260,13 @@ class FutureImageLoop:
             if t < now and t in self._past_cache:
                 # Past radar images are immutable — reuse from cache
                 already_have[t] = self._past_cache[t]
-            elif t < now and t in self._nowcast_cache:
-                # A nowcast frame becomes immutable once it is observed.
-                already_have[t] = self._nowcast_cache[t][1]
             elif t in self._model_times and t in self._model_cache:
                 # Model image cached and still valid
                 already_have[t] = self._model_cache[t]
             elif t > now and t in self._nowcast_cache:
+                # Only while t is in the future. Once t has passed, the cached
+                # frame is still the old forecast, not the observed radar, and
+                # must not be shown among the past frames.
                 cached_at, image = self._nowcast_cache[t]
                 if attempt_time - cached_at < _NOWCAST_CACHE_TTL:
                     already_have[t] = image
