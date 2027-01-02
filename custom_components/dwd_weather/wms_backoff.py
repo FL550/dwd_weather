@@ -5,11 +5,16 @@ fails under load with timeouts or server errors. Repeating the requests every
 few minutes only adds to that load. After such an answer all maps pause for 15
 minutes, then for 30 and at most 60 minutes while the errors go on. The pause is
 shared by all map entries because they all use the same server.
+
+Each pause is made up to 50 % longer at random, so installations that failed at
+the same moment do not all come back at the same moment. After a pause the
+first update only sends a single request as a probe, see probing().
 """
 
 from __future__ import annotations
 
 import logging
+import random
 import threading
 from datetime import UTC, datetime, timedelta
 
@@ -22,6 +27,9 @@ BACKOFF_STEPS = (
     timedelta(minutes=30),
     timedelta(minutes=60),
 )
+
+# A pause is made longer by a random factor up to this
+JITTER = 0.5
 
 # Errors that come from the server or the connection to it. WMSServiceException
 # covers errors reported by the Geoserver itself, e.g. an OutOfMemoryError.
@@ -44,6 +52,15 @@ class WMSBackoff:
         with self._lock:
             return self._until is not None and now < self._until
 
+    def probing(self, now: datetime | None = None) -> bool:
+        """Return True after a pause until a request went through again.
+
+        Callers then send a single request first instead of all they missed.
+        """
+        now = now or datetime.now(UTC)
+        with self._lock:
+            return self._until is not None and now >= self._until
+
     def failed(self, error: BaseException | str, now: datetime | None = None) -> None:
         """Start or extend the pause after a blocked or failed request."""
         now = now or datetime.now(UTC)
@@ -52,6 +69,7 @@ class WMSBackoff:
                 # Requests that were already running when the pause started
                 return
             step = BACKOFF_STEPS[min(self._level, len(BACKOFF_STEPS) - 1)]
+            step *= random.uniform(1, 1 + JITTER)
             self._level += 1
             self._until = now + step
         kind = (
@@ -62,7 +80,7 @@ class WMSBackoff:
         _LOGGER.warning(
             "DWD map server %s, pausing all map requests for %d minutes: %s",
             kind,
-            step.total_seconds() // 60,
+            round(step.total_seconds() / 60),
             error,
         )
 

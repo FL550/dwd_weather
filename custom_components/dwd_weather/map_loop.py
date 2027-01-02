@@ -39,6 +39,11 @@ _LOGGER = logging.getLogger(__name__)
 # low. Pause between two requests (seconds).
 _FETCH_PAUSE = 0.5
 
+# Past frames missed e.g. during a pause are fetched at most this many per
+# update while the loop already shows images, so a pause is not followed by a
+# burst. The others show the nearest image until a later update fetches them.
+_MAX_PAST_CATCH_UP = 2
+
 # After this many failed requests in a row the server is probably overloaded.
 # The remaining frames of the slot are skipped and all map requests pause, see
 # wms_backoff.py.
@@ -289,6 +294,25 @@ class FutureImageLoop:
                 # Must fetch: now, all nowcast (change every 5 min), new/expired model, new past
                 to_fetch.append(t)
 
+        # --- Spread the requests after a pause over several updates ---
+        deferred: list[datetime] = []
+        probing = bool(to_fetch) and WMS_BACKOFF.probing(attempt_time)
+        if probing:
+            # One request tells whether the server answers again
+            probe = now if now in to_fetch else to_fetch[0]
+            deferred = [t for t in to_fetch if t != probe]
+            to_fetch = [probe]
+        elif self._images:
+            missed_past = [t for t in to_fetch if t < now]
+            if len(missed_past) > _MAX_PAST_CATCH_UP:
+                # Newest first, older frames show the nearest image until then
+                deferred = sorted(missed_past)[:-_MAX_PAST_CATCH_UP]
+                to_fetch = [t for t in to_fetch if t not in deferred]
+        if deferred:
+            _LOGGER.debug(
+                "Deferring %d weather image(s) to a later update", len(deferred)
+            )
+
         _LOGGER.info(
             "Map update: now=%s, window=[%s -> %s], %d cached, %d to fetch (past cache: %d, model cache: %d)",
             now,
@@ -305,6 +329,7 @@ class FutureImageLoop:
         failed: list[datetime] = []
         self._fetch_errors.clear()
         consecutive_failures = 0
+        answered = False  # The server sent an image or "not published yet"
         # Set when the server blocks or keeps failing, then all maps pause
         server_error: BaseException | str | None = None
         for index, t in enumerate(to_fetch):
@@ -314,9 +339,11 @@ class FutureImageLoop:
             if result is _FRAME_NOT_PUBLISHED:
                 not_published_times.add(t)
                 consecutive_failures = 0
+                answered = True
             elif result is not None:
                 fetched[t] = result
                 consecutive_failures = 0
+                answered = True
             else:
                 failed.append(t)
                 consecutive_failures += 1
@@ -324,7 +351,8 @@ class FutureImageLoop:
                 # A redirect means the server does not serve us right now.
                 if isinstance(error, WMSRedirectError):
                     server_error = error
-                elif consecutive_failures >= _MAX_CONSECUTIVE_FAILURES:
+                # A failed probe starts the next, longer pause
+                elif probing or consecutive_failures >= _MAX_CONSECUTIVE_FAILURES:
                     server_error = error or "repeated errors"
             if server_error is not None:
                 skipped = to_fetch[index + 1 :]
@@ -339,7 +367,7 @@ class FutureImageLoop:
 
         if server_error is not None:
             WMS_BACKOFF.failed(server_error)
-        elif fetched:
+        elif answered:
             WMS_BACKOFF.succeeded()
 
         if failed:
